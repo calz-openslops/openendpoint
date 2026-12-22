@@ -1,0 +1,39 @@
+name: phoenix
+
+services:
+  phoenix:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: phoenix-server:latest
+    container_name: phoenix
+    restart: unless-stopped
+    ports:
+      - "${PHOENIX_PORT:-5555}:5555"
+    environment:
+      PHOENIX_BIND: 0.0.0.0:5555
+      PHOENIX_DATA_DIR: /data
+      PHOENIX_WEB_DIR: /app/web-dist
+      PHOENIX_AGENT_DIR: /app/agents-dist
+      # Administrator bootstrap/recovery. See .env.example and the README.
+      PHOENIX_ADMIN_USERNAME: ${PHOENIX_ADMIN_USERNAME:-admin}
+      PHOENIX_ADMIN_PASSWORD: ${PHOENIX_ADMIN_PASSWORD:-}
+      PHOENIX_ADMIN_SYNC: ${PHOENIX_ADMIN_SYNC:-false}
+      # Automatic pre-upgrade snapshots under /data/backups.
+      PHOENIX_BACKUP_ENABLED: ${PHOENIX_BACKUP_ENABLED:-true}
+      PHOENIX_BACKUP_KEEP: ${PHOENIX_BACKUP_KEEP:-5}
+      # Set a long random string in production. If omitted, one is generated
+      # and persisted in the data volume.
+      PHOENIX_JWT_SECRET: ${PHOENIX_JWT_SECRET:-}
+      RUST_LOG: phoenix_server=info,tower_http=warn
+    volumes:
+      - phoenix-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5555/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  phoenix-data:

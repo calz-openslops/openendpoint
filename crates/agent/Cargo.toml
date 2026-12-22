@@ -1,0 +1,28 @@
+[package]
+name = "phoenix-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phoenix telemetry agent for Linux and Windows"
+
+[[bin]]
+name = "phoenix-agent"
+path = "src/main.rs"
+
+[dependencies]
+phoenix-common = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+semver = { workspace = true }
+sysinfo = "0.33"
+clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+tracing-appender = "0.2"

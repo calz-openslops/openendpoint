@@ -1,0 +1,13 @@
+target
+**/target
+web/node_modules
+web/dist
+.cache
+data
+backups
+.env
+.env.*
+.git
+.gitignore
+*.log
+/tmp

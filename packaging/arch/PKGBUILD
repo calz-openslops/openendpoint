@@ -1,0 +1,32 @@
+# Arch Linux PKGBUILD for the Phoenix agent.
+#
+# Build locally with the static binary produced by scripts/build-agents.sh:
+#   cd packaging/arch
+#   cp ../../agents-dist/phoenix-agent-linux-x86_64 .
+#   cp ../phoenix-agent.service ../agent.toml.example .
+#   makepkg -si
+#
+# Or run scripts/build-arch.sh, which stages everything automatically.
+# The binary is static (musl), so no runtime dependencies are required.
+
+pkgname=phoenix-agent
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Phoenix telemetry and security agent"
+arch=('x86_64' 'aarch64')
+url="https://github.com/phoenix-monitor"
+license=('MIT')
+depends=('ca-certificates')
+optdepends=('systemd: service management')
+options=('!strip')
+install=phoenix-agent.install
+backup=()
+source=("phoenix-agent-linux-x86_64" "phoenix-agent.service" "agent.toml.example")
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+noextract=()
+
+package() {
+  install -Dm755 "$srcdir/phoenix-agent-linux-x86_64" "$pkgdir/usr/local/bin/phoenix-agent"
+  install -Dm644 "$srcdir/phoenix-agent.service" "$pkgdir/usr/lib/systemd/system/phoenix-agent.service"
+  install -Dm644 "$srcdir/agent.toml.example" "$pkgdir/usr/share/doc/phoenix-agent/agent.toml.example"
+}

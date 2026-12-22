@@ -1,0 +1,10 @@
+/target
+**/target
+node_modules
+web/dist
+.cache
+/data
+backups
+*.log
+.env
+.DS_Store

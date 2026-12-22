@@ -1,0 +1,25 @@
+[Unit]
+Description=Phoenix Telemetry Agent
+Documentation=https://github.com/phoenix-monitor
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/phoenix/agent.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/phoenix-agent run --config /etc/phoenix/agent.toml
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+# The agent reads RAPL counters for CPU wattage and tails system logs, so it
+# needs a fairly privileged sandbox. Everything except its own state and config
+# is read-only.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/phoenix /etc/phoenix
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

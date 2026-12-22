@@ -1,0 +1,13 @@
+[package]
+name = "phoenix-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One-time Windows installer for the Phoenix telemetry agent"
+
+[[bin]]
+name = "phoenix-installer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }

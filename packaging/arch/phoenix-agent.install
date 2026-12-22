@@ -1,0 +1,28 @@
+post_install() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+  fi
+  cat <<'MSG'
+
+Phoenix agent installed.
+
+Enroll this machine:
+  sudo phoenix-agent enroll --server https://your-phoenix-server --key phx_enroll_...
+
+Then start it at boot:
+  sudo phoenix-agent install-service
+  # or: sudo systemctl enable --now phoenix-agent
+
+MSG
+}
+
+post_upgrade() {
+  post_install
+}
+
+pre_remove() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now phoenix-agent >/dev/null 2>&1 || true
+    systemctl daemon-reload || true
+  fi
+}

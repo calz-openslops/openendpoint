@@ -1,0 +1,11 @@
+[package]
+name = "phoenix-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared wire types for the Phoenix telemetry platform"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }

@@ -1,0 +1,29 @@
+# Phoenix agent configuration example.
+# Copy to /etc/phoenix/agent.toml, then enroll:
+#   sudo phoenix-agent enroll --server https://phoenix.example.com --key phx_enroll_...
+# The enrollment command writes this file for you.
+
+server_url = "https://phoenix.example.com"
+agent_key = "phx_agent_..."
+agent_id = "00000000-0000-0000-0000-000000000000"
+name = "workstation-01"
+hostname = "workstation-01"
+tags = ["office", "windows"]
+
+# Collection cadence (the server can override these on check-in).
+interval_secs = 10
+log_interval_secs = 60
+heartbeat_secs = 30
+
+# Fallback wattage estimates when hardware sensors are unavailable.
+cpu_tdp_w = 125.0
+gpu_tdp_w = 250.0
+system_base_w = 45.0
+
+# Optional JSON file written by an FPS overlay: {"avg": 144.0, "max": 165.0, "low1": 98.0}
+# fps_file = "C:\\ProgramData\\Phoenix\\fps.json"
+
+state_dir = "/var/lib/phoenix"
+
+# Set to true only for lab servers with self-signed certificates.
+insecure_tls = false
