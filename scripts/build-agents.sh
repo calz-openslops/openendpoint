@@ -1,26 +1,21 @@
 #!/usr/bin/env bash
-# Build every Phoenix agent artifact used by the server's download page.
+# Build every OpenEndpoint agent artifact used by the server's download page.
 #
 # Outputs into agents-dist/:
-#   phoenix-agent-linux-x86_64          static musl build (distro agnostic)
-#   phoenix-agent-linux-x86_64-gnu      glibc build for debugging
-#   phoenix-agent-windows-x86_64.exe    Windows agent
-#   Phoenix-Agent-Setup.exe             one-time Windows installer
-#   phoenix-agent.deb / *.deb           Debian/Ubuntu package
-#   phoenix-agent.rpm                   RHEL/Fedora/Rocky package
-#   phoenix-agent.pkg.tar.zst           Arch package (when makepkg is present)
-#   manifest.json                       auto-registration manifest for the server
-#
-# Requirements: Rust toolchain, Node is not needed here. Cross compiling to
-# Windows needs x86_64-w64-mingw32-gcc. A musl toolchain is downloaded into
-# .cache/musl automatically on Debian/Ubuntu hosts; otherwise one is expected
-# on PATH (musl-gcc / x86_64-linux-musl-gcc).
+#   openendpoint-agent-linux-x86_64          static musl build (distro agnostic)
+#   openendpoint-agent-linux-x86_64-gnu      glibc build for debugging
+#   openendpoint-agent-windows-x86_64.exe    Windows agent
+#   OpenEndpoint-Agent-Setup.exe             one-time Windows installer
+#   openendpoint-agent.deb / *.deb           Debian/Ubuntu package
+#   openendpoint-agent.rpm                   RHEL/Fedora/Rocky package
+#   openendpoint-agent.pkg.tar.zst           Arch package (when makepkg is present)
+#   manifest.json                            auto-registration manifest for the server
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DIST="${PHOENIX_DIST:-$ROOT/agents-dist}"
-VERSION="${PHOENIX_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
+DIST="${OPENENDPOINT_DIST:-$ROOT/agents-dist}"
+VERSION="${OPENENDPOINT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
 TARGET_GNU="x86_64-unknown-linux-gnu"
 TARGET_MUSL="x86_64-unknown-linux-musl"
 TARGET_WIN="x86_64-pc-windows-gnu"
@@ -28,7 +23,7 @@ TARGET_WIN="x86_64-pc-windows-gnu"
 cd "$ROOT"
 mkdir -p "$DIST"
 
-echo "Phoenix agent build $VERSION"
+echo "OpenEndpoint agent build $VERSION"
 echo "────────────────────────────────────────────"
 
 ensure_target() {
@@ -41,8 +36,6 @@ ensure_target() {
   fi
 }
 
-# Make a musl C toolchain available without root by extracting Debian packages
-# into a private cache. Returns non-zero when no toolchain can be prepared.
 ensure_musl() {
   if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
     export MUSL_CC="x86_64-linux-musl-gcc"
@@ -91,8 +84,8 @@ EOF
 
 echo "→ building Linux GNU agent"
 ensure_target "$TARGET_GNU"
-cargo build --release -p phoenix-agent --target "$TARGET_GNU"
-cp -f "target/$TARGET_GNU/release/phoenix-agent" "$DIST/phoenix-agent-linux-x86_64-gnu"
+cargo build --release -p openendpoint-agent --target "$TARGET_GNU"
+cp -f "target/$TARGET_GNU/release/openendpoint-agent" "$DIST/openendpoint-agent-linux-x86_64-gnu"
 
 MUSL_OK=0
 if ensure_musl; then
@@ -100,27 +93,27 @@ if ensure_musl; then
   ensure_target "$TARGET_MUSL"
   if CC_x86_64_unknown_linux_musl="$MUSL_CC" \
      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$MUSL_CC" \
-     cargo build --release -p phoenix-agent --target "$TARGET_MUSL"; then
-    cp -f "target/$TARGET_MUSL/release/phoenix-agent" "$DIST/phoenix-agent-linux-x86_64"
+     cargo build --release -p openendpoint-agent --target "$TARGET_MUSL"; then
+    cp -f "target/$TARGET_MUSL/release/openendpoint-agent" "$DIST/openendpoint-agent-linux-x86_64"
     MUSL_OK=1
   else
     echo "  static build failed; falling back to the glibc binary"
   fi
 fi
 if [ "$MUSL_OK" != 1 ]; then
-  cp -f "$DIST/phoenix-agent-linux-x86_64-gnu" "$DIST/phoenix-agent-linux-x86_64"
+  cp -f "$DIST/openendpoint-agent-linux-x86_64-gnu" "$DIST/openendpoint-agent-linux-x86_64"
   echo "  warning: primary Linux agent is dynamically linked against glibc"
 fi
 
-if [ "${PHOENIX_BUILD_AARCH64:-0}" = 1 ]; then
+if [ "${OPENENDPOINT_BUILD_AARCH64:-0}" = 1 ]; then
   TARGET_ARM="aarch64-unknown-linux-musl"
   if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
     echo "→ building Linux aarch64 agent"
     ensure_target "$TARGET_ARM"
     CC_aarch64_unknown_linux_musl="aarch64-linux-musl-gcc" \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="aarch64-linux-musl-gcc" \
-      cargo build --release -p phoenix-agent --target "$TARGET_ARM"
-    cp -f "target/$TARGET_ARM/release/phoenix-agent" "$DIST/phoenix-agent-linux-aarch64"
+      cargo build --release -p openendpoint-agent --target "$TARGET_ARM"
+    cp -f "target/$TARGET_ARM/release/openendpoint-agent" "$DIST/openendpoint-agent-linux-aarch64"
   else
     echo "  skipping aarch64 (aarch64-linux-musl-gcc not found)"
   fi
@@ -130,17 +123,17 @@ WINDOWS_OK=0
 if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
   echo "→ building Windows agent"
   ensure_target "$TARGET_WIN"
-  cargo build --release -p phoenix-agent --target "$TARGET_WIN"
-  cp -f "target/$TARGET_WIN/release/phoenix-agent.exe" "$DIST/phoenix-agent-windows-x86_64.exe"
+  cargo build --release -p openendpoint-agent --target "$TARGET_WIN"
+  cp -f "target/$TARGET_WIN/release/openendpoint-agent.exe" "$DIST/openendpoint-agent-windows-x86_64.exe"
   WINDOWS_OK=1
 
-  if [ "${PHOENIX_SKIP_WINDOWS_INSTALLER:-0}" != 1 ]; then
+  if [ "${OPENENDPOINT_SKIP_WINDOWS_INSTALLER:-0}" != 1 ]; then
     echo "→ building Windows installer"
-    PHOENIX_AGENT_EXE="$DIST/phoenix-agent-windows-x86_64.exe" \
-      PHOENIX_AGENT_VERSION="$VERSION" \
-      cargo build --release -p phoenix-installer --target "$TARGET_WIN"
-    cp -f "target/$TARGET_WIN/release/phoenix-installer.exe" "$DIST/Phoenix-Agent-Setup.exe"
-    cp -f "target/$TARGET_WIN/release/phoenix-installer.exe" "$DIST/phoenix-installer-windows-x86_64.exe"
+    OPENENDPOINT_AGENT_EXE="$DIST/openendpoint-agent-windows-x86_64.exe" \
+      OPENENDPOINT_AGENT_VERSION="$VERSION" \
+      cargo build --release -p openendpoint-installer --target "$TARGET_WIN"
+    cp -f "target/$TARGET_WIN/release/openendpoint-installer.exe" "$DIST/OpenEndpoint-Agent-Setup.exe"
+    cp -f "target/$TARGET_WIN/release/openendpoint-installer.exe" "$DIST/openendpoint-installer-windows-x86_64.exe"
   fi
 else
   echo "  skipping Windows builds (x86_64-w64-mingw32-gcc not found)"
@@ -151,12 +144,12 @@ entries=()
 add_entry() {
   entries+=("{\"platform\":\"$1\",\"arch\":\"$2\",\"filename\":\"$3\",\"version\":\"$VERSION\",\"notes\":\"$4\"}")
 }
-add_entry linux x86_64 phoenix-agent-linux-x86_64 "Static Linux agent"
-if [ -f "$DIST/phoenix-agent-linux-aarch64" ]; then
-  add_entry linux aarch64 phoenix-agent-linux-aarch64 "Static Linux agent (aarch64)"
+add_entry linux x86_64 openendpoint-agent-linux-x86_64 "Static Linux agent"
+if [ -f "$DIST/openendpoint-agent-linux-aarch64" ]; then
+  add_entry linux aarch64 openendpoint-agent-linux-aarch64 "Static Linux agent (aarch64)"
 fi
 if [ "$WINDOWS_OK" = 1 ]; then
-  add_entry windows x86_64 phoenix-agent-windows-x86_64.exe "Windows agent"
+  add_entry windows x86_64 openendpoint-agent-windows-x86_64.exe "Windows agent"
 fi
 
 {
@@ -172,7 +165,7 @@ fi
   echo "}"
 } > "$DIST/manifest.json"
 
-if [ "${PHOENIX_BUILD_PACKAGES:-1}" = 1 ]; then
+if [ "${OPENENDPOINT_BUILD_PACKAGES:-1}" = 1 ]; then
   echo "→ building Debian package"
   "$ROOT/scripts/build-deb.sh" || echo "  warning: Debian package failed"
   echo "→ building RPM package"

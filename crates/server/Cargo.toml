@@ -1,22 +1,23 @@
 [package]
-name = "phoenix-server"
+name = "openendpoint-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Phoenix telemetry collection, analysis and alerting server"
+description = "OpenEndpoint IT security endpoint reporting, telemetry and log aggregation server"
 
 [[bin]]
-name = "phoenix-server"
+name = "openendpoint-server"
 path = "src/main.rs"
 
 [dependencies]
-phoenix-common = { workspace = true }
+openendpoint-common = { workspace = true }
 anyhow = { workspace = true }
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "trace", "cors", "compression-gzip", "limit", "set-header"] }
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "migrate", "macros", "json"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

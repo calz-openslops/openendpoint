@@ -39,7 +39,7 @@ function connect() {
       if (data.type === 'pong') return
       live.last = data
       live.at = Date.now()
-      window.dispatchEvent(new CustomEvent('phoenix:event', { detail: data }))
+      window.dispatchEvent(new CustomEvent('openendpoint:event', { detail: data }))
     } catch {
       /* ignore malformed frames */
     }
@@ -72,6 +72,6 @@ export function stopLive() {
 
 export function onLive(handler: (event: any) => void): () => void {
   const wrapped = (e: Event) => handler((e as CustomEvent).detail)
-  window.addEventListener('phoenix:event', wrapped)
-  return () => window.removeEventListener('phoenix:event', wrapped)
+  window.addEventListener('openendpoint:event', wrapped)
+  return () => window.removeEventListener('openendpoint:event', wrapped)
 }

@@ -1,10 +1,10 @@
-# Phoenix agent configuration example.
-# Copy to /etc/phoenix/agent.toml, then enroll:
-#   sudo phoenix-agent enroll --server https://phoenix.example.com --key phx_enroll_...
+# OpenEndpoint agent configuration example.
+# Copy to /etc/openendpoint/agent.toml, then enroll:
+#   sudo openendpoint-agent enroll --server https://openendpoint.example.com --key oe_enroll_...
 # The enrollment command writes this file for you.
 
-server_url = "https://phoenix.example.com"
-agent_key = "phx_agent_..."
+server_url = "https://openendpoint.example.com"
+agent_key = "oe_agent_..."
 agent_id = "00000000-0000-0000-0000-000000000000"
 name = "workstation-01"
 hostname = "workstation-01"
@@ -21,9 +21,9 @@ gpu_tdp_w = 250.0
 system_base_w = 45.0
 
 # Optional JSON file written by an FPS overlay: {"avg": 144.0, "max": 165.0, "low1": 98.0}
-# fps_file = "C:\\ProgramData\\Phoenix\\fps.json"
+# fps_file = "C:\\ProgramData\\OpenEndpoint\\fps.json"
 
-state_dir = "/var/lib/phoenix"
+state_dir = "/var/lib/openendpoint"
 
 # Set to true only for lab servers with self-signed certificates.
 insecure_tls = false

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts/core'
-import { LineChart, BarChart, PieChart } from 'echarts/charts'
+import { LineChart, BarChart, PieChart, GaugeChart } from 'echarts/charts'
 import {
   GridComponent,
   TooltipComponent,
@@ -11,11 +11,13 @@ import {
   GraphicComponent,
 } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
+import { theme } from '../theme'
 
 echarts.use([
   LineChart,
   BarChart,
   PieChart,
+  GaugeChart,
   GridComponent,
   TooltipComponent,
   LegendComponent,
@@ -43,7 +45,7 @@ onMounted(() => {
 })
 
 watch(
-  () => props.option,
+  () => [props.option, theme.mode],
   () => render(),
   { deep: true },
 )

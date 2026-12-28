@@ -9,6 +9,38 @@ export interface User {
   disabled: boolean
 }
 
+export interface MacEntry {
+  interface?: string
+  mac: string
+  ip?: string
+}
+
+export interface StorageDrive {
+  model?: string
+  kind?: string
+  size_bytes?: number
+  interface?: string
+}
+
+export interface MonitorInfo {
+  name?: string
+  port?: string
+  resolution?: string
+  serial?: string
+}
+
+export interface InventoryAutoRule {
+  id: string
+  name: string
+  match_field: 'hostname' | 'mac' | 'os' | 'tag' | string
+  match_value: string
+  organization: string
+  location: string
+  department: string
+  enabled: boolean
+  created_at: number
+}
+
 export interface Agent {
   id: string
   name: string
@@ -20,9 +52,20 @@ export interface Agent {
   tags: string[]
   last_seen: number | null
   enrolled_at: number
-  pending_update: number
-  disabled: number
+  pending_update: boolean
+  disabled: boolean
   notes: string
+  organization?: string
+  location?: string
+  department?: string
+  assigned_user?: string
+  asset_tag?: string
+  mac_addresses?: Array<MacEntry | string>
+  cpu_model?: string
+  ram_detail?: string
+  storage_drives?: StorageDrive[]
+  monitors?: MonitorInfo[]
+  inventory_synced_at?: number | null
   online: boolean
   cpu_pct: number | null
   mem_pct: number | null
@@ -42,6 +85,10 @@ export interface Agent {
   uptime_s: number | null
   fps_avg: number | null
   fps_low1: number | null
+  battery_pct?: number | null
+  battery_health_pct?: number | null
+  battery_cycles?: number | null
+  battery_state?: string | null
   stats?: { logs: number; open_alerts: number; metrics: number }
 }
 
@@ -72,6 +119,45 @@ export interface LogEntry {
   severity: string
   category: string
   message: string
+  event_id?: string | null
+  template_id?: string | null
+  threat_level?: 'low' | 'high' | 'emergency' | string | null
+  alert_suppressed?: boolean
+  template_title?: string | null
+  template_explanation?: string | null
+  template_action?: string | null
+}
+
+export interface LogTemplate {
+  id: string
+  event_id: string
+  platform: string
+  title: string
+  match_source: string
+  match_pattern: string
+  threat_level: 'low' | 'high' | 'emergency'
+  explanation: string
+  recommended_action: string
+  alert_enabled: boolean
+  builtin: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface LogIgnoreRule {
+  id: string
+  name: string
+  agent_id: string | null
+  agent_name: string | null
+  template_id: string | null
+  template_title: string | null
+  event_id: string
+  match_source: string
+  match_text: string
+  reason: string
+  enabled: boolean
+  created_by: string
+  created_at: number
 }
 
 export interface Rule {
@@ -82,9 +168,9 @@ export interface Rule {
   threshold: number
   severity: string
   cooldown_secs: number
-  enabled: number
+  enabled: boolean
   agent_id: string | null
-  telegram: number
+  telegram: boolean
   created_at: number
 }
 
@@ -106,6 +192,26 @@ export interface MetricPoint {
   fps_avg: number | null
   fps_max: number | null
   fps_low1: number | null
+  battery_pct?: number | null
+  battery_health_pct?: number | null
+}
+
+export interface MetricStat {
+  min: number | null
+  avg: number | null
+  peak: number | null
+}
+
+export interface AgentMetricsStats {
+  samples: number
+  cpu_pct: MetricStat
+  mem_pct: MetricStat
+  gpu_pct: MetricStat
+  cpu_temp_c: MetricStat
+  gpu_temp_c: MetricStat
+  system_power_w: MetricStat
+  battery_pct: MetricStat
+  battery_health_pct: MetricStat
 }
 
 export interface PowerAgentTotals {
@@ -184,4 +290,14 @@ export interface AgentVersion {
   notes: string
   is_latest: boolean
   created_at: number
+}
+
+export interface HealthInfo {
+  status: string
+  version: string
+  setup_required: boolean
+  uptime_secs: number
+  site_name: string
+  database?: string
+  redis?: string
 }

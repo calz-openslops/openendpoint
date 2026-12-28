@@ -69,10 +69,10 @@ const linuxCommand = computed(() => {
   const key = enrollmentKey.value || '<enrollment-key>'
   const base = `--server ${origin.value} --key ${key}`
   if (linuxKind.value === 'debian') {
-    return `curl -fLO ${origin.value}/download/phoenix-agent.deb\nsudo apt install ./phoenix-agent.deb\nsudo phoenix-agent enroll ${base}\nsudo phoenix-agent install-service`
+    return `curl -fLO ${origin.value}/download/openendpoint-agent.deb\nsudo apt install ./openendpoint-agent.deb\nsudo openendpoint-agent enroll ${base}\nsudo openendpoint-agent install-service`
   }
   if (linuxKind.value === 'fedora') {
-    return `curl -fLO ${origin.value}/download/phoenix-agent.rpm\nsudo dnf install ./phoenix-agent.rpm\nsudo phoenix-agent enroll ${base}\nsudo phoenix-agent install-service`
+    return `curl -fLO ${origin.value}/download/openendpoint-agent.rpm\nsudo dnf install ./openendpoint-agent.rpm\nsudo openendpoint-agent enroll ${base}\nsudo openendpoint-agent install-service`
   }
   if (linuxKind.value === 'arch') {
     return `# static binary (works on Arch)\ncurl -fsSL ${origin.value}/download/install.sh | sudo sh -s -- ${base}`
@@ -82,12 +82,12 @@ const linuxCommand = computed(() => {
 
 const windowsCommand = computed(() => {
   const key = enrollmentKey.value || '<enrollment-key>'
-  return `Invoke-WebRequest "${origin.value}/download/Phoenix-Agent-Setup.exe" -OutFile "$env:TEMP\\Phoenix-Setup.exe"\nStart-Process "$env:TEMP\\Phoenix-Setup.exe" -ArgumentList '--server "${origin.value}" --key "${key}"' -Verb RunAs`
+  return `Invoke-WebRequest "${origin.value}/download/OpenEndpoint-Agent-Setup.exe" -OutFile "$env:TEMP\\OpenEndpoint-Setup.exe"\nStart-Process "$env:TEMP\\OpenEndpoint-Setup.exe" -ArgumentList '--server "${origin.value}" --key "${key}"' -Verb RunAs`
 })
 
 const windowsPortable = computed(() => {
   const key = enrollmentKey.value || '<enrollment-key>'
-  return `Invoke-WebRequest "${origin.value}/download/agent/windows/x86_64" -OutFile "phoenix-agent.exe"\n.\\phoenix-agent.exe enroll --server ${origin.value} --key ${key}\n.\\phoenix-agent.exe install-service`
+  return `Invoke-WebRequest "${origin.value}/download/agent/windows/x86_64" -OutFile "openendpoint-agent.exe"\n.\\openendpoint-agent.exe enroll --server ${origin.value} --key ${key}\n.\\openendpoint-agent.exe install-service`
 })
 
 async function pushUpdate(agent: Agent) {
@@ -141,17 +141,17 @@ onBeforeUnmount(() => {
   <div>
     <div class="page-head">
       <div>
-        <h1 class="page-title">Fleet agents</h1>
-        <p class="page-sub">Enrolled PCs and servers streaming telemetry into Phoenix.</p>
+        <h1 class="page-title">Fleet endpoints</h1>
+        <p class="page-sub">Enrolled PCs and servers shared across Tool 1 (Hardware Monitoring) and Tool 2 (Computer Logs).</p>
       </div>
       <div class="page-actions">
         <button class="btn" @click="showSettings = true"><Icon name="settings" :size="15" /> Enrollment</button>
-        <button class="btn btn-primary" @click="openDeploy"><Icon name="plus" :size="15" /> Deploy agent</button>
+        <button class="btn btn-primary" @click="openDeploy"><Icon name="plus" :size="15" /> Deploy endpoint</button>
       </div>
     </div>
 
     <div class="grid cols-4 mb">
-      <StatCard label="Total agents" :value="String(agents.length)" icon="servers" :hint="`${pending} update${pending === 1 ? '' : 's'} queued`" />
+      <StatCard label="Total endpoints" :value="String(agents.length)" icon="servers" :hint="`${pending} update${pending === 1 ? '' : 's'} queued`" />
       <StatCard label="Online" :value="String(online)" icon="activity" tone="good" hint="Reported within 2 minutes" />
       <StatCard label="Offline" :value="String(agents.length - online)" icon="clock" :tone="agents.length - online > 0 ? 'warn' : 'default'" hint="Check agent service" />
       <StatCard label="Outdated" :value="String(agents.filter((a) => a.version !== serverVersion).length)" icon="refresh" :tone="agents.filter((a) => a.version !== serverVersion).length ? 'warn' : 'default'" :hint="`Server ${serverVersion}`" />
@@ -178,7 +178,7 @@ onBeforeUnmount(() => {
         <table class="data">
           <thead>
             <tr>
-              <th>Agent</th>
+              <th>Endpoint</th>
               <th>Status</th>
               <th>Platform</th>
               <th>Version</th>
@@ -191,9 +191,9 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="loading"><td colspan="10"><div class="empty"><span class="spinner"></span> Loading agents…</div></td></tr>
-            <tr v-else-if="!filtered.length"><td colspan="10"><div class="empty"><Icon name="servers" /> No agents match this filter.</div></td></tr>
-            <tr v-for="a in filtered" :key="a.id" class="pointer" @click="router.push(`/agents/${a.id}`)">
+            <tr v-if="loading"><td colspan="10"><div class="empty"><span class="spinner"></span> Loading endpoints…</div></td></tr>
+            <tr v-else-if="!filtered.length"><td colspan="10"><div class="empty"><Icon name="servers" /> No endpoints match this filter.</div></td></tr>
+            <tr v-for="a in filtered" :key="a.id" class="pointer" @click="router.push(`/endpoints/${a.id}`)">
               <td>
                 <div class="agent-cell">
                   <div class="agent-avatar">{{ initials(a.name) }}</div>
@@ -232,7 +232,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <Modal :open="showDeploy" title="Deploy a Phoenix agent" subtitle="Enrollment key is required once; the agent stores a unique key afterwards." width="780px" @close="showDeploy = false">
+    <Modal :open="showDeploy" title="Deploy an OpenEndpoint agent" subtitle="Enrollment key is required once; the agent stores a unique key afterwards." width="780px" @close="showDeploy = false">
       <div class="tabs">
         <button class="tab" :class="{ active: deployOS === 'linux' }" @click="deployOS = 'linux'">Linux</button>
         <button class="tab" :class="{ active: deployOS === 'windows' }" @click="deployOS = 'windows'">Windows</button>

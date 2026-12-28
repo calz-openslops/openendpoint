@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use phoenix_common::{UpdateInfo, UpdateStatus};
+use openendpoint_common::{UpdateInfo, UpdateStatus};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -33,13 +33,13 @@ pub async fn apply_update(
         std::fs::write(&new_path, &bytes)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))?;
-        let script = state_dir.join("phoenix-updater.sh");
+        let script = state_dir.join("openendpoint-updater.sh");
         let body = format!(
             "#!/bin/sh\nset -e\nPID=\"$1\"\nNEW={new}\nEXE={exe}\nCFG={cfg}\n\
              while kill -0 \"$PID\" 2>/dev/null; do sleep 1; done\n\
              cp -f \"$NEW\" \"$EXE\"\nchmod 755 \"$EXE\"\nrm -f \"$NEW\"\n\
-             if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled phoenix-agent >/dev/null 2>&1; then\n\
-               systemctl restart phoenix-agent\n\
+             if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled openendpoint-agent >/dev/null 2>&1; then\n\
+               systemctl restart openendpoint-agent\n\
              else\n  nohup \"$EXE\" run --config \"$CFG\" >/dev/null 2>&1 &\nfi\n\
              rm -f \"$0\"\n",
             new = shell_quote(&new_path.to_string_lossy()),
@@ -48,7 +48,7 @@ pub async fn apply_update(
         );
         std::fs::write(&script, body)?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
-        let unit = format!("phoenix-agent-updater-{}", std::process::id());
+        let unit = format!("openendpoint-agent-updater-{}", std::process::id());
         let status = std::process::Command::new("systemd-run")
             .args(["--quiet", "--collect", "--unit", &unit, "/bin/sh"])
             .arg(&script)
@@ -70,20 +70,20 @@ pub async fn apply_update(
 
     #[cfg(windows)]
     {
-        let new_path = state_dir.join("phoenix-agent.new.exe");
+        let new_path = state_dir.join("openendpoint-agent.new.exe");
         std::fs::write(&new_path, &bytes)?;
-        let script = state_dir.join("phoenix-updater.ps1");
+        let script = state_dir.join("openendpoint-updater.ps1");
         let body = format!(
             "$ErrorActionPreference='SilentlyContinue'\n\
              Start-Sleep -Seconds 3\n\
              $new={new}\n$exe={exe}\n$cfg={cfg}\n\
-             Stop-ScheduledTask -TaskName 'PhoenixAgent'\n\
+             Stop-ScheduledTask -TaskName 'OpenEndpointAgent'\n\
              Start-Sleep -Seconds 2\n\
              Copy-Item -Force $new $exe\n\
-             $task = Get-ScheduledTask -TaskName 'PhoenixAgent'\n\
-             if ($task) {{ Start-ScheduledTask -TaskName 'PhoenixAgent' }} else {{ Start-Process -FilePath $exe -ArgumentList @('run','--config',$cfg) -WindowStyle Hidden }}\n\
+             $task = Get-ScheduledTask -TaskName 'OpenEndpointAgent'\n\
+             if ($task) {{ Start-ScheduledTask -TaskName 'OpenEndpointAgent' }} else {{ Start-Process -FilePath $exe -ArgumentList @('run','--config',$cfg) -WindowStyle Hidden }}\n\
              Remove-Item -Force $new\nRemove-Item -Force $PSCommandPath\n\
-             Unregister-ScheduledTask -TaskName 'PhoenixAgentUpdater' -Confirm:$false\n",
+             Unregister-ScheduledTask -TaskName 'OpenEndpointAgentUpdater' -Confirm:$false\n",
             new = ps_quote(&new_path.to_string_lossy()),
             exe = ps_quote(&current.to_string_lossy()),
             cfg = ps_quote(&config_path.to_string_lossy()),
@@ -95,7 +95,7 @@ pub async fn apply_update(
         );
         let status = std::process::Command::new("schtasks.exe")
             .args([
-                "/Create", "/TN", "PhoenixAgentUpdater", "/TR", &tr,
+                "/Create", "/TN", "OpenEndpointAgentUpdater", "/TR", &tr,
                 "/SC", "ONCE", "/ST", "23:59", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
             ])
             .status();
@@ -103,7 +103,7 @@ pub async fn apply_update(
             anyhow::bail!("failed to create updater task");
         }
         let _ = std::process::Command::new("schtasks.exe")
-            .args(["/Run", "/TN", "PhoenixAgentUpdater"])
+            .args(["/Run", "/TN", "OpenEndpointAgentUpdater"])
             .status();
     }
 
@@ -114,7 +114,7 @@ fn write_pending(state_dir: &Path, update: &UpdateInfo, from: &str) -> Result<()
     let value = serde_json::json!({
         "from_version": from,
         "to_version": update.version,
-        "ts": phoenix_common::now_ms(),
+        "ts": openendpoint_common::now_ms(),
     });
     std::fs::write(state_dir.join("pending_update.json"), serde_json::to_vec(&value)?)?;
     Ok(())

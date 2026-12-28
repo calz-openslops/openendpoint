@@ -1,26 +1,20 @@
 #!/usr/bin/env bash
-# Create a consistent snapshot of the live Phoenix SQLite database.
-# The server keeps running; SQLite's online backup API handles WAL safely.
+# Create a consistent PostgreSQL dump of the live OpenEndpoint database.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if ! docker compose ps --status running --services | grep -qx phoenix; then
-  echo "Phoenix is not running. Start it with: docker compose up -d" >&2
-  exit 1
-fi
-
-if ! docker compose exec -T phoenix sh -c 'command -v sqlite3 >/dev/null 2>&1'; then
-  echo "sqlite3 is missing from the running image." >&2
-  echo "Rebuild once with: docker compose up -d --build" >&2
+if ! docker compose ps --status running --services | grep -qx postgres; then
+  echo "OpenEndpoint PostgreSQL is not running. Start it with: docker compose up -d" >&2
   exit 1
 fi
 
 mkdir -p backups
 stamp=$(date +%Y%m%d-%H%M%S)
-tmp="/tmp/phoenix-backup-$stamp.db"
+out="backups/openendpoint-$stamp.sql.gz"
 
-docker compose exec -T phoenix sqlite3 /data/phoenix.db ".backup '$tmp'"
-docker cp "phoenix:$tmp" "backups/phoenix-$stamp.db"
-docker compose exec -T phoenix rm -f "$tmp"
+PG_USER="${POSTGRES_USER:-openendpoint}"
+PG_DB="${POSTGRES_DB:-openendpoint}"
 
-echo "Backup written to backups/phoenix-$stamp.db"
+docker compose exec -T postgres pg_dump -U "$PG_USER" -d "$PG_DB" --clean --if-exists | gzip > "$out"
+
+echo "Backup written to $out"

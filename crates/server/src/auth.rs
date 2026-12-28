@@ -16,6 +16,13 @@ pub struct Claims {
     pub exp: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedUserState {
+    username: String,
+    role: String,
+    disabled: bool,
+}
+
 /// Role hierarchy. Guests can read, operators can triage, admins configure.
 pub const ROLES: &[&str] = &["guest", "normal", "admin"];
 
@@ -106,23 +113,37 @@ pub async fn require_auth(
         .ok_or_else(|| AppError::Unauthorized("missing bearer token".into()))?;
     let mut claims = verify_token(&state.jwt_secret, &token)?;
 
-    // Re-read the account on every request so disabling, deleting or changing
-    // a user's role takes effect immediately instead of waiting for the JWT
-    // to expire.
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT username, role, disabled FROM users WHERE id = ?",
-    )
-    .bind(&claims.sub)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((username, role, disabled)) = row else {
+    let cache_key = format!("oe:user:{}", claims.sub);
+    let user_state = if let Some(cached) = state.cache.get_json::<CachedUserState>(&cache_key).await {
+        Some(cached)
+    } else {
+        let row: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT username, role, disabled FROM users WHERE id = $1",
+        )
+        .bind(&claims.sub)
+        .fetch_optional(&state.db)
+        .await?;
+        if let Some((username, role, disabled)) = row {
+            let entry = CachedUserState {
+                username,
+                role,
+                disabled,
+            };
+            state.cache.set_json(&cache_key, &entry, 15).await;
+            Some(entry)
+        } else {
+            None
+        }
+    };
+
+    let Some(user) = user_state else {
         return Err(AppError::Unauthorized("account no longer exists".into()));
     };
-    if disabled != 0 {
+    if user.disabled {
         return Err(AppError::Unauthorized("account is suspended".into()));
     }
-    claims.username = username;
-    claims.role = role;
+    claims.username = user.username;
+    claims.role = user.role;
 
     req.extensions_mut().insert(claims);
     Ok(next.run(req).await)
@@ -136,7 +157,7 @@ pub fn secret_eq(a: &str, b: &str) -> bool {
     ha == hb
 }
 
-/// Authenticate an agent request by its X-Agent-Key header.
+/// Authenticate an agent request by its X-Agent-Key header (Redis-cached).
 pub async fn authenticate_agent(
     state: &SharedState,
     headers: &axum::http::HeaderMap,
@@ -146,11 +167,26 @@ pub async fn authenticate_agent(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::Unauthorized("missing agent key".into()))?;
     let hash = crate::routes::agents::hash_key(key);
+    let cache_key = format!("oe:agent_auth:{hash}");
+
+    if let Some(cached) = state
+        .cache
+        .get_json::<crate::routes::agents::AgentRow>(&cache_key)
+        .await
+    {
+        if !cached.disabled {
+            return Ok(cached);
+        }
+    }
+
     let row = sqlx::query_as::<_, crate::routes::agents::AgentRow>(
-        "SELECT * FROM agents WHERE agent_key_hash = ? AND disabled = 0",
+        "SELECT * FROM agents WHERE agent_key_hash = $1 AND disabled = FALSE",
     )
-    .bind(hash)
+    .bind(&hash)
     .fetch_optional(&state.db)
     .await?;
-    row.ok_or_else(|| AppError::Unauthorized("unknown agent key".into()))
+
+    let agent = row.ok_or_else(|| AppError::Unauthorized("unknown agent key".into()))?;
+    state.cache.set_json(&cache_key, &agent, 30).await;
+    Ok(agent)
 }

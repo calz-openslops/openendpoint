@@ -1,33 +1,73 @@
-name: phoenix
+name: openendpoint
 
 services:
-  phoenix:
+  postgres:
+    image: postgres:16-alpine
+    container_name: openendpoint-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-openendpoint}
+      POSTGRES_USER: ${POSTGRES_USER:-openendpoint}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openendpoint}
+    volumes:
+      - openendpoint-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-openendpoint} -d ${POSTGRES_DB:-openendpoint}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: openendpoint-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - openendpoint-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  openendpoint:
     build:
       context: .
       dockerfile: Dockerfile
-    image: phoenix-server:latest
-    container_name: phoenix
+    image: openendpoint-server:latest
+    container_name: openendpoint
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     ports:
-      - "${PHOENIX_PORT:-5555}:5555"
+      - "${OPENENDPOINT_PORT:-5555}:5555"
     environment:
-      PHOENIX_BIND: 0.0.0.0:5555
-      PHOENIX_DATA_DIR: /data
-      PHOENIX_WEB_DIR: /app/web-dist
-      PHOENIX_AGENT_DIR: /app/agents-dist
+      OPENENDPOINT_BIND: 0.0.0.0:5555
+      OPENENDPOINT_DATA_DIR: /data
+      OPENENDPOINT_WEB_DIR: /app/web-dist
+      OPENENDPOINT_AGENT_DIR: /app/agents-dist
+      OPENENDPOINT_PGHOST: postgres
+      OPENENDPOINT_PGPORT: 5432
+      OPENENDPOINT_PGUSER: ${POSTGRES_USER:-openendpoint}
+      OPENENDPOINT_PGPASSWORD: ${POSTGRES_PASSWORD:-openendpoint}
+      OPENENDPOINT_PGDATABASE: ${POSTGRES_DB:-openendpoint}
+      OPENENDPOINT_REDIS_URL: redis://redis:6379/0
+      OPENENDPOINT_DB_MAX_CONNS: ${OPENENDPOINT_DB_MAX_CONNS:-32}
       # Administrator bootstrap/recovery. See .env.example and the README.
-      PHOENIX_ADMIN_USERNAME: ${PHOENIX_ADMIN_USERNAME:-admin}
-      PHOENIX_ADMIN_PASSWORD: ${PHOENIX_ADMIN_PASSWORD:-}
-      PHOENIX_ADMIN_SYNC: ${PHOENIX_ADMIN_SYNC:-false}
-      # Automatic pre-upgrade snapshots under /data/backups.
-      PHOENIX_BACKUP_ENABLED: ${PHOENIX_BACKUP_ENABLED:-true}
-      PHOENIX_BACKUP_KEEP: ${PHOENIX_BACKUP_KEEP:-5}
+      OPENENDPOINT_ADMIN_USERNAME: ${OPENENDPOINT_ADMIN_USERNAME:-admin}
+      OPENENDPOINT_ADMIN_PASSWORD: ${OPENENDPOINT_ADMIN_PASSWORD:-}
+      OPENENDPOINT_ADMIN_SYNC: ${OPENENDPOINT_ADMIN_SYNC:-false}
       # Set a long random string in production. If omitted, one is generated
       # and persisted in the data volume.
-      PHOENIX_JWT_SECRET: ${PHOENIX_JWT_SECRET:-}
-      RUST_LOG: phoenix_server=info,tower_http=warn
+      OPENENDPOINT_JWT_SECRET: ${OPENENDPOINT_JWT_SECRET:-}
+      RUST_LOG: openendpoint_server=info,tower_http=warn
     volumes:
-      - phoenix-data:/data
+      - openendpoint-data:/data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5555/api/health"]
       interval: 30s
@@ -36,4 +76,6 @@ services:
       start_period: 15s
 
 volumes:
-  phoenix-data:
+  openendpoint-pgdata:
+  openendpoint-redis:
+  openendpoint-data:

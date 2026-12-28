@@ -1,8 +1,8 @@
 import { reactive } from 'vue'
 import type { SessionUser } from './types'
 
-const TOKEN_KEY = 'phoenix.token'
-const USER_KEY = 'phoenix.user'
+const TOKEN_KEY = 'openendpoint.token'
+const USER_KEY = 'openendpoint.user'
 
 function readUser(): SessionUser | null {
   try {
@@ -59,7 +59,7 @@ export function isAdmin() {
   return roleRank(session.user?.role) >= 2
 }
 
-/** Normal/operator: triage alerts and edit agent metadata. */
+/** Normal/operator: triage alerts and edit endpoint metadata. */
 export function canOperate() {
   return roleRank(session.user?.role) >= 1
 }

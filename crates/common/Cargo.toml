@@ -1,9 +1,9 @@
 [package]
-name = "phoenix-common"
+name = "openendpoint-common"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared wire types for the Phoenix telemetry platform"
+description = "Shared wire types for the OpenEndpoint IT security endpoint reporting platform"
 
 [dependencies]
 serde = { workspace = true }

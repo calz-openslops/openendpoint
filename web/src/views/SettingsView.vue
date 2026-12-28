@@ -30,7 +30,7 @@ const savingUser = ref(false)
 const userForm = reactive({ username: '', password: '', role: 'normal', disabled: false })
 
 const form = reactive<Record<string, string>>({
-  site_name: 'Phoenix',
+  site_name: 'openendpoint',
   currency: 'USD',
   electricity_rate: '0.87',
   retention_days: '90',
@@ -65,7 +65,7 @@ const enrollmentKey = computed(() => form.enrollment_key || '<enrollment-key>')
 
 const installCommand = computed(() => {
   if (installOS.value === 'windows') {
-    return `Invoke-WebRequest "${origin.value}/download/Phoenix-Agent-Setup.exe" -OutFile "$env:TEMP\\Phoenix-Setup.exe"\nStart-Process "$env:TEMP\\Phoenix-Setup.exe" -ArgumentList '--server "${origin.value}" --key "${enrollmentKey.value}"' -Verb RunAs`
+    return `Invoke-WebRequest "${origin.value}/download/OpenEndpoint-Agent-Setup.exe" -OutFile "$env:TEMP\\OpenEndpoint-Setup.exe"\nStart-Process "$env:TEMP\\OpenEndpoint-Setup.exe" -ArgumentList '--server "${origin.value}" --key "${enrollmentKey.value}"' -Verb RunAs`
   }
   return `curl -fsSL ${origin.value}/download/install.sh | sudo sh -s -- --server ${origin.value} --key ${enrollmentKey.value}`
 })
@@ -311,7 +311,7 @@ onMounted(() => {
     <div class="page-head">
       <div>
         <h1 class="page-title">Settings</h1>
-        <p class="page-sub">Plate configuration, monitoring defaults, integrations, agent builds and deployment.</p>
+        <p class="page-sub">Platform configuration, monitoring defaults, integrations, agent builds and deployment.</p>
       </div>
       <div class="page-actions">
         <button class="btn" @click="admin ? load() : undefined"><Icon name="refresh" :size="15" /> Reload</button>
@@ -381,7 +381,7 @@ onMounted(() => {
             </div>
             <div class="form-row">
               <div class="field"><label class="label">Log tail lines on install</label><input v-model="form.log_tail_lines" class="input" type="number" min="50" max="5000" /></div>
-              <div class="field"><label class="label">FPS overlay file</label><input v-model="form.fps_file" class="input" placeholder="C:\ProgramData\Phoenix\fps.json or /var/lib/phoenix/fps.json" /><div class="faint" style="font-size: 11px">JSON with avg, max, low1 — written by RTSS, PresentMon or a custom overlay.</div></div>
+              <div class="field"><label class="label">FPS overlay file</label><input v-model="form.fps_file" class="input" placeholder="C:\ProgramData\OpenEndpoint\fps.json or /var/lib/openendpoint/fps.json" /><div class="faint" style="font-size: 11px">JSON with avg, max, low1 — written by RTSS, PresentMon or a custom overlay.</div></div>
             </div>
             <div class="form-row">
               <div class="field"><label class="label">Collect security logs</label><select v-model="form.collect_security_logs" class="select"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
@@ -391,7 +391,7 @@ onMounted(() => {
           </div>
         </div>
         <div class="card">
-          <div class="card-head"><div><h3 class="card-title">Power sources</h3><p class="card-sub">How Phoenix measures wattage</p></div></div>
+          <div class="card-head"><div><h3 class="card-title">Power sources</h3><p class="card-sub">How OpenEndpoint measures wattage</p></div></div>
           <div class="card-body">
             <div class="legend-list">
               <div class="legend-row"><span class="badge badge-good">RAPL</span><strong>Intel / AMD CPU</strong></div>
@@ -423,7 +423,7 @@ onMounted(() => {
         <div class="card">
           <div class="card-head"><div><h3 class="card-title">Notification policy</h3><p class="card-sub">Per-rule delivery</p></div></div>
           <div class="card-body">
-            <p class="auth-note" style="margin-top: 0">Each detection rule has its own Telegram toggle and cooldown. Rules can be scoped to a single agent or the entire fleet in the <strong>Alerts</strong> view.</p>
+            <p class="auth-note" style="margin-top: 0">Manage all alert rules, per-tool toggles, global pause switch, and channels directly in <strong>Tool 5 · Alerting</strong>.</p>
             <div class="divider"></div>
             <div class="kv">
               <dt>Default cooldown</dt><dd>{{ form.alert_cooldown_secs }} s</dd>
@@ -493,9 +493,9 @@ onMounted(() => {
             <div class="code-block">{{ installCommand }}<button class="copy-btn" @click="copyText(installCommand)"><Icon name="copy" :size="14" /></button></div>
             <div class="grid cols-2 mt">
               <div class="mini-stat"><div class="k">Linux installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.sh</div></div>
-              <div class="mini-stat"><div class="k">Windows installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/Phoenix-Agent-Setup.exe</div></div>
-              <div class="mini-stat"><div class="k">Debian package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/phoenix-agent.deb</div></div>
-              <div class="mini-stat"><div class="k">RPM package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/phoenix-agent.rpm</div></div>
+              <div class="mini-stat"><div class="k">Windows installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.exe</div></div>
+              <div class="mini-stat"><div class="k">Debian package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.deb</div></div>
+              <div class="mini-stat"><div class="k">RPM package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.rpm</div></div>
             </div>
           </div>
         </div>
@@ -567,9 +567,9 @@ onMounted(() => {
           <div class="card-head"><div><h3 class="card-title">Your profile</h3><p class="card-sub">Signed-in account</p></div></div>
           <div class="card-body">
             <div class="inline" style="gap: 12px; margin-bottom: 14px">
-              <div class="avatar" style="width: 44px; height: 44px; font-size: 15px">{{ initials(session.user?.username || 'P') }}</div>
+              <div class="avatar" style="width: 44px; height: 44px; font-size: 15px">{{ initials(session.user?.username || 'O') }}</div>
               <div>
-                <div style="font-size: 15px; font-weight: 700; color: var(--ice)">{{ session.user?.username || 'operator' }}</div>
+                <div style="font-size: 15px; font-weight: 700; color: var(--text)">{{ session.user?.username || 'operator' }}</div>
                 <span class="badge" :class="session.user?.role === 'admin' ? 'badge-good' : session.user?.role === 'guest' ? 'badge-neutral' : 'badge-warning'">{{ roleLabel(session.user?.role || 'guest') }}</span>
               </div>
             </div>
@@ -601,13 +601,13 @@ onMounted(() => {
               <div class="legend-row"><span class="badge badge-good">SHA-256</span><strong>agent key hashes</strong></div>
               <div class="legend-row"><span class="badge badge-warning">TLS</span><strong>terminate at reverse proxy</strong></div>
             </div>
-            <p class="auth-note mt">Run Phoenix behind HTTPS (Caddy, nginx or Traefik) whenever agents traverse untrusted networks. Agents support <code>--insecure</code> only for lab certificates; avoid it in production.</p>
+            <p class="auth-note mt">Run OpenEndpoint behind HTTPS (Caddy, nginx or Traefik) whenever agents traverse untrusted networks. Agents support <code>--insecure</code> only for lab certificates; avoid it in production.</p>
           </div>
         </div>
       </div>
     </template>
 
-    <Modal :open="showUser" :title="editingUser ? 'Edit user' : 'Create user'" :subtitle="editingUser ? editingUser.username : 'Give a teammate access to Phoenix'" width="560px" @close="showUser = false">
+    <Modal :open="showUser" :title="editingUser ? 'Edit user' : 'Create user'" :subtitle="editingUser ? editingUser.username : 'Give a teammate access to OpenEndpoint'" width="560px" @close="showUser = false">
       <div class="form-grid">
         <div class="field">
           <label class="label">Username</label>

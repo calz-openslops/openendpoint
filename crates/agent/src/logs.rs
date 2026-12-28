@@ -1,4 +1,4 @@
-use phoenix_common::LogItem;
+use openendpoint_common::LogItem;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -60,7 +60,7 @@ fn classification(source: &str, line: &str) -> (&'static str, &'static str) {
         || lower.contains("pam_unix")
         || lower.contains("login")
         || lower.contains("su:");
-    let mut severity = if phoenix_common::looks_suspicious(line) {
+    let mut severity = if openendpoint_common::looks_suspicious(line) {
         "security"
     } else if lower.contains("kernel panic") || lower.contains("out of memory") || lower.contains("oom-kill") {
         "critical"
@@ -157,7 +157,7 @@ impl UnixCollector {
     fn collect(&mut self) -> Vec<LogItem> {
         use std::io::{Read, Seek, SeekFrom};
         let mut out = Vec::new();
-        let now = phoenix_common::now_ms();
+        let now = openendpoint_common::now_ms();
         for path in &self.files {
             let Ok(meta) = std::fs::metadata(path) else {
                 continue;
@@ -294,7 +294,7 @@ if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress -Depth 3 }
             serde_json::Value::Array(v) => v,
             other => vec![other],
         };
-        let now = phoenix_common::now_ms();
+        let now = openendpoint_common::now_ms();
         let mut out = Vec::new();
         for ev in events {
             let id = ev.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -308,7 +308,7 @@ if ($items.Count -gt 0) { $items | ConvertTo-Json -Compress -Depth 3 }
                 .map(|d| d.timestamp_millis())
                 .unwrap_or(now);
             let (mut severity, category) = map_event(id, level, message);
-            if phoenix_common::looks_suspicious(message) {
+            if openendpoint_common::looks_suspicious(message) {
                 severity = "security";
             }
             let message = truncate(message.trim(), 2000);

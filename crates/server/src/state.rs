@@ -1,11 +1,13 @@
-use sqlx::SqlitePool;
+use crate::cache::RedisCache;
+use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast;
 
 pub struct AppState {
-    pub db: SqlitePool,
+    pub db: PgPool,
+    pub cache: RedisCache,
     pub jwt_secret: String,
     pub data_dir: PathBuf,
     pub web_dir: PathBuf,
@@ -18,42 +20,50 @@ pub type SharedState = Arc<AppState>;
 
 impl AppState {
     pub fn broadcast(&self, value: serde_json::Value) {
-        let _ = self.tx.send(value.to_string());
+        let text = value.to_string();
+        let _ = self.tx.send(text.clone());
+        self.cache.publish_event(text);
     }
 }
 
-/// Read a settings row, returning None when unset.
-pub async fn get_setting(db: &SqlitePool, key: &str) -> Result<Option<String>, sqlx::Error> {
-    let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+const SETTING_TTL_SECS: u64 = 60;
+
+/// Read a settings row (Redis-cached, backed by PostgreSQL), returning None when unset.
+pub async fn get_setting(state: &AppState, key: &str) -> Result<Option<String>, sqlx::Error> {
+    let cache_key = format!("oe:setting:{key}");
+    if let Some(val) = state.cache.get_string(&cache_key).await {
+        return Ok(Some(val));
+    }
+    let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = $1")
         .bind(key)
-        .fetch_optional(db)
+        .fetch_optional(&state.db)
         .await?;
+    if let Some((ref v,)) = row {
+        state.cache.set_string(&cache_key, v, SETTING_TTL_SECS).await;
+    }
     Ok(row.map(|r| r.0))
 }
 
-pub async fn get_setting_or(db: &SqlitePool, key: &str, default: &str) -> String {
-    get_setting(db, key)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| default.to_string())
-}
-
-pub async fn set_setting(db: &SqlitePool, key: &str, value: &str) -> Result<(), sqlx::Error> {
+pub async fn set_setting(state: &AppState, key: &str, value: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
     )
     .bind(key)
     .bind(value)
-    .bind(phoenix_common::now_ms())
-    .execute(db)
+    .bind(openendpoint_common::now_ms())
+    .execute(&state.db)
     .await?;
+    state
+        .cache
+        .set_string(&format!("oe:setting:{key}"), value, SETTING_TTL_SECS)
+        .await;
+    state.cache.del("oe:agent_config").await;
     Ok(())
 }
 
-pub async fn get_f64(db: &SqlitePool, key: &str, default: f64) -> f64 {
-    get_setting(db, key)
+pub async fn get_f64(state: &AppState, key: &str, default: f64) -> f64 {
+    get_setting(state, key)
         .await
         .ok()
         .flatten()
@@ -61,8 +71,8 @@ pub async fn get_f64(db: &SqlitePool, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-pub async fn get_u64(db: &SqlitePool, key: &str, default: u64) -> u64 {
-    get_setting(db, key)
+pub async fn get_u64(state: &AppState, key: &str, default: u64) -> u64 {
+    get_setting(state, key)
         .await
         .ok()
         .flatten()
@@ -70,24 +80,42 @@ pub async fn get_u64(db: &SqlitePool, key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-pub async fn get_bool(db: &SqlitePool, key: &str, default: bool) -> bool {
-    match get_setting(db, key).await.ok().flatten() {
+pub async fn get_bool(state: &AppState, key: &str, default: bool) -> bool {
+    match get_setting(state, key).await.ok().flatten() {
         Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
         None => default,
     }
 }
 
-/// Build the runtime agent config from server settings.
-pub async fn agent_config(db: &SqlitePool) -> phoenix_common::AgentConfig {
-    let mut c = phoenix_common::AgentConfig::default();
-    c.interval_secs = get_u64(db, "agent_interval_secs", c.interval_secs).await.clamp(2, 3600);
-    c.log_interval_secs = get_u64(db, "agent_log_interval_secs", c.log_interval_secs).await.clamp(10, 3600);
-    c.cpu_tdp_w = get_f64(db, "default_cpu_tdp_w", c.cpu_tdp_w).await;
-    c.gpu_tdp_w = get_f64(db, "default_gpu_tdp_w", c.gpu_tdp_w).await;
-    c.system_base_w = get_f64(db, "default_system_base_w", c.system_base_w).await;
-    c.collect_security_logs = get_bool(db, "collect_security_logs", true).await;
-    c.collect_error_logs = get_bool(db, "collect_error_logs", true).await;
-    c.log_tail_lines = get_u64(db, "log_tail_lines", 400).await.clamp(50, 5000);
-    c.fps_file = get_setting(db, "fps_file").await.ok().flatten().filter(|s| !s.is_empty());
+/// Build the runtime agent config from server settings (cached in Redis).
+pub async fn agent_config(state: &AppState) -> openendpoint_common::AgentConfig {
+    if let Some(cached) = state
+        .cache
+        .get_json::<openendpoint_common::AgentConfig>("oe:agent_config")
+        .await
+    {
+        return cached;
+    }
+    let mut c = openendpoint_common::AgentConfig::default();
+    c.interval_secs = get_u64(state, "agent_interval_secs", c.interval_secs)
+        .await
+        .clamp(2, 3600);
+    c.log_interval_secs = get_u64(state, "agent_log_interval_secs", c.log_interval_secs)
+        .await
+        .clamp(10, 3600);
+    c.cpu_tdp_w = get_f64(state, "default_cpu_tdp_w", c.cpu_tdp_w).await;
+    c.gpu_tdp_w = get_f64(state, "default_gpu_tdp_w", c.gpu_tdp_w).await;
+    c.system_base_w = get_f64(state, "default_system_base_w", c.system_base_w).await;
+    c.collect_security_logs = get_bool(state, "collect_security_logs", true).await;
+    c.collect_error_logs = get_bool(state, "collect_error_logs", true).await;
+    c.log_tail_lines = get_u64(state, "log_tail_lines", 400)
+        .await
+        .clamp(50, 5000);
+    c.fps_file = get_setting(state, "fps_file")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+    state.cache.set_json("oe:agent_config", &c, SETTING_TTL_SECS).await;
     c
 }

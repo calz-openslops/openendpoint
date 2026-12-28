@@ -49,20 +49,20 @@ impl AgentSettings {
 }
 
 pub fn default_config_path() -> PathBuf {
-    if let Ok(p) = std::env::var("PHOENIX_CONFIG") {
+    if let Ok(p) = std::env::var("OPENENDPOINT_CONFIG") {
         return PathBuf::from(p);
     }
     #[cfg(windows)]
     {
-        PathBuf::from(r"C:\ProgramData\Phoenix\agent.toml")
+        PathBuf::from(r"C:\ProgramData\OpenEndpoint\agent.toml")
     }
     #[cfg(not(windows))]
     {
         if is_root() {
-            PathBuf::from("/etc/phoenix/agent.toml")
+            PathBuf::from("/etc/openendpoint/agent.toml")
         } else {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".config/phoenix/agent.toml")
+            PathBuf::from(home).join(".config/openendpoint/agent.toml")
         }
     }
 }
@@ -81,17 +81,17 @@ fn is_root() -> bool {
 }
 
 pub fn default_state_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("PHOENIX_STATE_DIR") {
+    if let Ok(p) = std::env::var("OPENENDPOINT_STATE_DIR") {
         return PathBuf::from(p);
     }
     #[cfg(windows)]
     {
-        PathBuf::from(r"C:\ProgramData\Phoenix")
+        PathBuf::from(r"C:\ProgramData\OpenEndpoint")
     }
     #[cfg(not(windows))]
     {
         if is_root() {
-            PathBuf::from("/var/lib/phoenix")
+            PathBuf::from("/var/lib/openendpoint")
         } else {
             // Non-root CLI use (for example enrollment before `sudo
             // install-service`) must not require write access to /var/lib.
@@ -106,7 +106,7 @@ pub fn default_state_dir() -> PathBuf {
                         .map(|home| PathBuf::from(home).join(".local/state"))
                 })
                 .unwrap_or_else(|| PathBuf::from("."));
-            base.join("phoenix")
+            base.join("openendpoint")
         }
     }
 }
@@ -143,7 +143,7 @@ pub fn hostname() -> String {
 }
 
 impl AgentSettings {
-    pub fn apply_server_config(&mut self, cfg: &phoenix_common::AgentConfig) {
+    pub fn apply_server_config(&mut self, cfg: &openendpoint_common::AgentConfig) {
         self.interval_secs = cfg.interval_secs.clamp(2, 3600);
         self.log_interval_secs = cfg.log_interval_secs.clamp(10, 3600);
         self.heartbeat_secs = cfg.heartbeat_secs.clamp(10, 600);

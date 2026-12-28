@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenEndpoint Endpoint Management & Telemetry Agent
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/openendpoint/agent.toml
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/openendpoint-agent run --config /etc/openendpoint/agent.toml
+Restart=on-failure
+RestartSec=10
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

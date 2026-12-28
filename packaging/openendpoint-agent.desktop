@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=openendpoint Agent
+Comment=Check status and update the openendpoint endpoint agent
+Exec=/usr/local/bin/openendpoint-agent ui
+Icon=openendpoint
+Terminal=false
+Type=Application
+Categories=System;Utility;

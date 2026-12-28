@@ -1,18 +1,19 @@
 [package]
-name = "phoenix-agent"
+name = "openendpoint-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Phoenix telemetry agent for Linux and Windows"
+description = "Lightweight OpenEndpoint telemetry, log, inventory, and remote administration agent for Linux and Windows"
 
 [[bin]]
-name = "phoenix-agent"
+name = "openendpoint-agent"
 path = "src/main.rs"
 
 [dependencies]
-phoenix-common = { workspace = true }
+openendpoint-common = { workspace = true }
 anyhow = { workspace = true }
-tokio = { workspace = true }
+# Single-threaded Tokio runtime minimizes RAM and thread overhead on old hardware.
+tokio = { version = "1", features = ["rt", "macros", "signal", "time", "process", "fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
@@ -22,7 +23,7 @@ tracing-subscriber = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 semver = { workspace = true }
-sysinfo = "0.33"
+sysinfo = { version = "0.33", default-features = false, features = ["system", "component", "disk", "network"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 tracing-appender = "0.2"

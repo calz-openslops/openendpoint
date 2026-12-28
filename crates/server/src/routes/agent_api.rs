@@ -1,14 +1,14 @@
 use crate::alerts;
 use crate::auth::{authenticate_agent, secret_eq};
 use crate::error::{ApiResult, AppError};
-use crate::routes::agents::{AgentRow, audit};
+use crate::routes::agents::{audit, AgentRow};
 use crate::state::{agent_config, get_setting, SharedState};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
-use phoenix_common::{
+use openendpoint_common::{
     normalize_severity, AgentConfig, EnrollRequest, EnrollResponse, IngestRequest, IngestResponse,
     UpdateInfo, UpdateStatus,
 };
@@ -20,7 +20,7 @@ pub async fn enroll(
     State(state): State<SharedState>,
     Json(body): Json<EnrollRequest>,
 ) -> Result<Json<EnrollResponse>, AppError> {
-    let expected = get_setting(&state.db, "enrollment_key")
+    let expected = get_setting(&state, "enrollment_key")
         .await?
         .unwrap_or_default();
     if expected.is_empty() || !secret_eq(&expected, body.enrollment_key.trim()) {
@@ -36,18 +36,19 @@ pub async fn enroll(
     } else {
         body.name.trim().to_string()
     };
-    let now = phoenix_common::now_ms();
-    let tags = serde_json::to_string(&body.tags).unwrap_or_else(|_| "[]".into());
+    let now = openendpoint_common::now_ms();
+    let tags = json!(body.tags);
 
-    let existing: Option<(String,)> = sqlx::query_as("SELECT id FROM agents WHERE hostname = ? LIMIT 1")
-        .bind(hostname)
-        .fetch_optional(&state.db)
-        .await?;
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT id, agent_key_hash FROM agents WHERE hostname = $1 LIMIT 1")
+            .bind(hostname)
+            .fetch_optional(&state.db)
+            .await?;
 
-    let agent_id = if let Some((id,)) = existing {
+    let agent_id = if let Some((id, old_hash)) = existing {
         sqlx::query(
-            "UPDATE agents SET name=?, os=?, platform=?, arch=?, version=?, agent_key_hash=?,
-             tags=?, last_seen=?, disabled=0 WHERE id=?",
+            "UPDATE agents SET name = $1, os = $2, platform = $3, arch = $4, version = $5,
+             agent_key_hash = $6, tags = $7, last_seen = $8, disabled = FALSE WHERE id = $9",
         )
         .bind(&name)
         .bind(&body.os)
@@ -60,12 +61,13 @@ pub async fn enroll(
         .bind(&id)
         .execute(&state.db)
         .await?;
+        state.cache.del(&format!("oe:agent_auth:{old_hash}")).await;
         id
     } else {
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO agents (id,name,hostname,os,platform,arch,version,agent_key_hash,tags,last_seen,enrolled_at)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO agents (id, name, hostname, os, platform, arch, version, agent_key_hash, tags, last_seen, enrolled_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(&id)
         .bind(&name)
@@ -83,13 +85,20 @@ pub async fn enroll(
         id
     };
 
-    state.broadcast(json!({"type":"agent_enrolled","agent_id":agent_id,"name":name,"hostname":hostname}));
-    tracing::info!(agent = %name, %hostname, platform = %body.platform, "agent enrolled");
+    let _ = crate::routes::inventory::apply_rules_for_agent(&state, &agent_id, false).await;
+
+    state.broadcast(json!({
+        "type": "agent_enrolled",
+        "agent_id": agent_id,
+        "name": name,
+        "hostname": hostname
+    }));
+    tracing::info!(agent = %name, %hostname, platform = %body.platform, "endpoint enrolled");
 
     Ok(Json(EnrollResponse {
         agent_id,
         agent_key: key,
-        config: agent_config(&state.db).await,
+        config: agent_config(&state).await,
     }))
 }
 
@@ -98,7 +107,7 @@ pub async fn agent_get_config(
     headers: HeaderMap,
 ) -> Result<Json<AgentConfig>, AppError> {
     authenticate_agent(&state, &headers).await?;
-    Ok(Json(agent_config(&state.db).await))
+    Ok(Json(agent_config(&state).await))
 }
 
 pub async fn ingest(
@@ -107,29 +116,37 @@ pub async fn ingest(
     Json(body): Json<IngestRequest>,
 ) -> Result<Json<IngestResponse>, AppError> {
     let agent = authenticate_agent(&state, &headers).await?;
-    let now = phoenix_common::now_ms();
+    let now = openendpoint_common::now_ms();
 
     let mut samples = body.backlog.clone();
     if let Some(m) = body.metrics.clone() {
         samples.push(m);
     }
-    // Protect the server from unbounded backfills; keep the newest samples.
     if samples.len() > 240 {
         samples.drain(0..samples.len() - 240);
     }
-    for mut m in samples {
-        if m.ts <= 0 || (now - m.ts).abs() > 86_400_000 {
-            m.ts = now;
+
+    if !samples.is_empty() {
+        let mut tx = state.db.begin().await?;
+        for m in &mut samples {
+            if m.ts <= 0 || (now - m.ts).abs() > 86_400_000 {
+                m.ts = now;
+            }
+            insert_metric_tx(&mut tx, &agent.id, m).await?;
         }
-        insert_metric(&state, &agent.id, &m).await?;
-        let mut event = serde_json::to_value(&m).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = event.as_object_mut() {
-            obj.insert("type".into(), json!("metrics"));
-            obj.insert("agent_id".into(), json!(agent.id));
-            obj.insert("agent_name".into(), json!(agent.name));
+        tx.commit().await?;
+
+        for m in &samples {
+            let mut event = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = event.as_object_mut() {
+                obj.insert("type".into(), json!("metrics"));
+                obj.insert("agent_id".into(), json!(agent.id));
+                obj.insert("agent_name".into(), json!(agent.name));
+            }
+            state.broadcast(event);
         }
-        state.broadcast(event);
     }
+
     if let Some(m) = body.metrics.as_ref() {
         if let Err(e) = alerts::evaluate_metrics(&state, &agent, m).await {
             tracing::warn!(error = %e, agent = %agent.id, "metric rule evaluation failed");
@@ -147,7 +164,7 @@ pub async fn ingest(
         }
         log.message = alerts::truncate(log.message.trim(), 4000);
         log.raw = log.raw.as_deref().map(|r| alerts::truncate(r, 8000));
-        let suspicious = phoenix_common::looks_suspicious(&log.message);
+        let suspicious = openendpoint_common::looks_suspicious(&log.message);
         let sev = normalize_severity(&log.severity);
         log.severity = if suspicious && (sev == "info" || sev == "warning") {
             "security".to_string()
@@ -160,27 +177,66 @@ pub async fn ingest(
         if log.source.trim().is_empty() {
             log.source = "system".into();
         }
-        let fingerprint = log.fingerprint.clone().filter(|f| !f.is_empty()).unwrap_or_else(|| {
-            let mut h = Sha256::new();
-            h.update(log.source.as_bytes());
-            h.update(log.category.as_bytes());
-            h.update(log.message.as_bytes());
-            hex::encode(h.finalize())[..32].to_string()
-        });
-        let dup: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM logs WHERE agent_id = ? AND fingerprint = ? AND ts > ? LIMIT 1",
-        )
-        .bind(&agent.id)
-        .bind(&fingerprint)
-        .bind(now - 300_000)
-        .fetch_optional(&state.db)
-        .await?;
-        if dup.is_some() {
+        let fingerprint = log
+            .fingerprint
+            .clone()
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| {
+                let mut h = Sha256::new();
+                h.update(log.source.as_bytes());
+                h.update(log.category.as_bytes());
+                h.update(log.message.as_bytes());
+                hex::encode(h.finalize())[..32].to_string()
+            });
+
+        // Fast O(1) log deduplication via Redis; falls back to PostgreSQL when Redis is offline.
+        let dedup_key = format!("oe:log_dedup:{}:{}", agent.id, fingerprint);
+        let is_dup = match state.cache.claim_once(&dedup_key, 300).await {
+            Some(claimed) => !claimed,
+            None => {
+                let dup: Option<(i32,)> = sqlx::query_as(
+                    "SELECT 1 FROM logs WHERE agent_id = $1 AND fingerprint = $2 AND ts > $3 LIMIT 1",
+                )
+                .bind(&agent.id)
+                .bind(&fingerprint)
+                .bind(now - 300_000)
+                .fetch_optional(&state.db)
+                .await?;
+                dup.is_some()
+            }
+        };
+        if is_dup {
             continue;
         }
+
+        let analysis =
+            crate::routes::log_rules::analyze_log(&state, &agent.id, &log.source, &log.message)
+                .await
+                .unwrap_or(crate::routes::log_rules::LogAnalysis {
+                    event_id: None,
+                    template: None,
+                    threat_level: None,
+                    suppressed: false,
+                });
+
+        // Elevate severity if an emergency/high template matched an info/warning log
+        if let Some(ref tpl) = analysis.template {
+            if tpl.threat_level == "emergency" && log.severity != "critical" {
+                log.severity = "critical".to_string();
+            } else if tpl.threat_level == "high"
+                && (log.severity == "info" || log.severity == "warning")
+            {
+                log.severity = "security".to_string();
+            }
+        }
+
+        let template_id = analysis.template.as_ref().map(|t| t.id.as_str());
+        let threat_level = analysis.threat_level.as_deref();
+
         sqlx::query(
-            "INSERT INTO logs (agent_id,ts,source,severity,category,message,raw,fingerprint,created_at)
-             VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO logs (agent_id, ts, source, severity, category, message, raw, fingerprint, created_at,
+                               event_id, template_id, threat_level, alert_suppressed)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(&agent.id)
         .bind(log.ts)
@@ -191,6 +247,10 @@ pub async fn ingest(
         .bind(&log.raw)
         .bind(&fingerprint)
         .bind(now)
+        .bind(&analysis.event_id)
+        .bind(template_id)
+        .bind(threat_level)
+        .bind(analysis.suppressed)
         .execute(&state.db)
         .await?;
 
@@ -204,19 +264,49 @@ pub async fn ingest(
                 "severity": log.severity,
                 "category": log.category,
                 "message": log.message,
+                "event_id": analysis.event_id,
+                "threat_level": analysis.threat_level,
+                "template_title": analysis.template.as_ref().map(|t| &t.title),
+                "alert_suppressed": analysis.suppressed,
             }
         }));
 
-        if log.severity == "security"
-            || log.severity == "critical"
-            || log.severity == "error"
-            || suspicious
-        {
-            match alerts::evaluate_log(&state, &agent, &log, &fingerprint).await {
+        let should_eval = !analysis.suppressed
+            && (analysis.template.as_ref().map(|t| t.alert_enabled).unwrap_or(false)
+                || log.severity == "security"
+                || log.severity == "critical"
+                || log.severity == "error"
+                || suspicious);
+
+        if should_eval {
+            match alerts::evaluate_log(&state, &agent, &log, &fingerprint, &analysis).await {
                 Ok(created) => alerts_created += created.len(),
                 Err(e) => tracing::warn!(error = %e, "log alert evaluation failed"),
             }
         }
+    }
+
+    if let Some(inv) = body.inventory.as_ref() {
+        sqlx::query(
+            "UPDATE agents
+             SET mac_addresses = $1,
+                 cpu_model = COALESCE(NULLIF($2, ''), cpu_model),
+                 ram_detail = COALESCE(NULLIF($3, ''), ram_detail),
+                 storage_drives = $4,
+                 monitors = $5,
+                 inventory_synced_at = $6
+             WHERE id = $7",
+        )
+        .bind(json!(inv.mac_addresses))
+        .bind(inv.cpu_model.as_deref().unwrap_or(""))
+        .bind(inv.ram_detail.as_deref().unwrap_or(""))
+        .bind(json!(inv.storage_drives))
+        .bind(json!(inv.monitors))
+        .bind(now)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await?;
+        let _ = crate::routes::inventory::apply_rules_for_agent(&state, &agent.id, false).await;
     }
 
     if let Some(status) = body.update_status.as_ref() {
@@ -224,14 +314,14 @@ pub async fn ingest(
     }
 
     if !body.agent_version.is_empty() {
-        sqlx::query("UPDATE agents SET last_seen = ?, version = ? WHERE id = ?")
+        sqlx::query("UPDATE agents SET last_seen = $1, version = $2 WHERE id = $3")
             .bind(now)
             .bind(&body.agent_version)
             .bind(&agent.id)
             .execute(&state.db)
             .await?;
     } else {
-        sqlx::query("UPDATE agents SET last_seen = ? WHERE id = ?")
+        sqlx::query("UPDATE agents SET last_seen = $1 WHERE id = $2")
             .bind(now)
             .bind(&agent.id)
             .execute(&state.db)
@@ -245,10 +335,9 @@ pub async fn ingest(
         "version": body.agent_version,
     }));
 
-    // Determine whether an update should be offered.
     let version_row: Option<(String, String, String, i64, String)> = sqlx::query_as(
         "SELECT version, sha256, filename, size, notes FROM agent_versions
-         WHERE platform = ? AND arch = ? AND is_latest = 1 ORDER BY created_at DESC LIMIT 1",
+         WHERE platform = $1 AND arch = $2 AND is_latest = TRUE ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&agent.platform)
     .bind(&agent.arch)
@@ -263,7 +352,7 @@ pub async fn ingest(
     let update = version_row.and_then(|(version, sha256, filename, size, notes)| {
         let newer = semver::Version::parse(version.trim_start_matches('v')).ok()
             > semver::Version::parse(current_version.trim_start_matches('v')).ok();
-        if !newer && agent.pending_update == 0 {
+        if !newer && !agent.pending_update {
             return None;
         }
         Some(UpdateInfo {
@@ -271,35 +360,175 @@ pub async fn ingest(
             version,
             sha256,
             size: size as u64,
-            mandatory: agent.pending_update == 1,
+            mandatory: agent.pending_update,
             notes: format!("{notes} ({filename})"),
         })
     });
+
+    // Fetch and claim queued remote actions for this agent
+    let action_rows = sqlx::query(
+        "UPDATE remote_actions
+         SET status = 'running', updated_at = $1
+         WHERE id IN (
+             SELECT id FROM remote_actions
+             WHERE agent_id = $2 AND status = 'queued'
+             ORDER BY created_at ASC LIMIT 5
+         )
+         RETURNING id, kind, command",
+    )
+    .bind(now)
+    .bind(&agent.id)
+    .fetch_all(&state.db)
+    .await?;
+    let pending_actions: Vec<openendpoint_common::AgentRemoteTask> = action_rows
+        .iter()
+        .map(|r| {
+            use sqlx::Row;
+            openendpoint_common::AgentRemoteTask {
+                id: r.get("id"),
+                kind: r.get("kind"),
+                command: r.get("command"),
+            }
+        })
+        .collect();
+
+    // Fetch and claim queued software deployments for this agent
+    let deploy_rows = sqlx::query(
+        "UPDATE deployment_jobs j
+         SET status = 'running', updated_at = $1
+         FROM software_packages p
+         WHERE j.package_id = p.id
+           AND j.id IN (
+               SELECT id FROM deployment_jobs
+               WHERE agent_id = $2 AND status = 'queued'
+               ORDER BY created_at ASC LIMIT 2
+           )
+         RETURNING j.id, j.package_id, j.package_name, p.source_type, p.install_cmd, p.filename, p.sha256, p.silent_args",
+    )
+    .bind(now)
+    .bind(&agent.id)
+    .fetch_all(&state.db)
+    .await?;
+    let pending_deployments: Vec<openendpoint_common::AgentDeployTask> = deploy_rows
+        .iter()
+        .map(|r| {
+            use sqlx::Row;
+            let source_type: String = r.get("source_type");
+            let pkg_id: String = r.get("package_id");
+            let download_url = if source_type == "upload" {
+                Some(format!("/api/agent/package/{pkg_id}"))
+            } else {
+                None
+            };
+            openendpoint_common::AgentDeployTask {
+                id: r.get("id"),
+                package_name: r.get("package_name"),
+                source_type,
+                install_cmd: r.get("install_cmd"),
+                download_url,
+                filename: r.get("filename"),
+                sha256: r.get("sha256"),
+                silent_args: r.get("silent_args"),
+            }
+        })
+        .collect();
+
+    // Check active emergency screen broadcast targeting this computer
+    let org_loc_dept: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT organization, location, department FROM agents WHERE id = $1",
+    )
+    .bind(&agent.id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (ag_org, ag_loc, ag_dept) = org_loc_dept.unwrap_or_default();
+
+    let emerg_rows = sqlx::query(
+        "SELECT id, title, message, severity, scope_type, scope_value, agent_ids,
+                fullscreen, play_sound, lock_input, require_ack
+         FROM emergency_broadcasts
+         WHERE status = 'active'
+         ORDER BY created_at DESC LIMIT 5",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut active_emergency = None;
+    for r in emerg_rows {
+        use sqlx::Row;
+        let stype: String = r.get("scope_type");
+        let sval: String = r.get("scope_value");
+        let aids: Value = r.get("agent_ids");
+        let targeted = match stype.as_str() {
+            "all" => true,
+            "organization" => !sval.is_empty() && sval.eq_ignore_ascii_case(&ag_org),
+            "location" => !sval.is_empty() && sval.eq_ignore_ascii_case(&ag_loc),
+            "department" => !sval.is_empty() && sval.eq_ignore_ascii_case(&ag_dept),
+            "agents" => aids
+                .as_array()
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some(&agent.id)))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if targeted {
+            active_emergency = Some(openendpoint_common::AgentEmergencyTask {
+                id: r.get("id"),
+                title: r.get("title"),
+                message: r.get("message"),
+                severity: r.get("severity"),
+                fullscreen: r.get("fullscreen"),
+                play_sound: r.get("play_sound"),
+                lock_input: r.get("lock_input"),
+                require_ack: r.get("require_ack"),
+            });
+            break;
+        }
+    }
 
     Ok(Json(IngestResponse {
         ok: true,
         server_time: now,
         update,
-        config: Some(agent_config(&state.db).await),
+        config: Some(agent_config(&state).await),
         message: if alerts_created > 0 {
             format!("{alerts_created} alerts raised")
         } else {
             String::new()
         },
+        pending_actions,
+        pending_deployments,
+        active_emergency,
     }))
 }
 
-async fn insert_metric(
-    state: &SharedState,
+async fn insert_metric_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     agent_id: &str,
-    m: &phoenix_common::MetricsSample,
+    m: &openendpoint_common::MetricsSample,
 ) -> Result<(), AppError> {
+    let extra = m.extra.as_ref().and_then(|v| v.as_object());
+    let battery_pct = m
+        .battery_pct
+        .or_else(|| extra.and_then(|o| o.get("battery_pct")?.as_f64()));
+    let battery_health_pct = m
+        .battery_health_pct
+        .or_else(|| extra.and_then(|o| o.get("battery_health_pct")?.as_f64()));
+    let battery_cycles = m.battery_cycles.or_else(|| {
+        extra
+            .and_then(|o| o.get("battery_cycles")?.as_i64())
+            .map(|v| v as i32)
+    });
+    let battery_state = m.battery_state.clone().or_else(|| {
+        extra
+            .and_then(|o| o.get("battery_state")?.as_str())
+            .map(|s| s.to_string())
+    });
+
     sqlx::query(
-        "INSERT INTO metrics (agent_id,ts,cpu_pct,mem_used,mem_total,swap_used,swap_total,load1,
-         cpu_temp_c,gpu_temp_c,gpu_pct,cpu_power_w,gpu_power_w,system_power_w,power_source,
-         net_rx_bps,net_tx_bps,disk_read_bps,disk_write_bps,disk_used,disk_total,uptime_s,
-         process_count,fps_avg,fps_max,fps_low1,extra)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO metrics (agent_id, ts, cpu_pct, mem_used, mem_total, swap_used, swap_total, load1,
+         cpu_temp_c, gpu_temp_c, gpu_pct, cpu_power_w, gpu_power_w, system_power_w, power_source,
+         net_rx_bps, net_tx_bps, disk_read_bps, disk_write_bps, disk_used, disk_total, uptime_s,
+         process_count, fps_avg, fps_max, fps_low1,
+         battery_pct, battery_health_pct, battery_cycles, battery_state, extra)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)",
     )
     .bind(agent_id)
     .bind(m.ts)
@@ -327,8 +556,12 @@ async fn insert_metric(
     .bind(m.fps_avg)
     .bind(m.fps_max)
     .bind(m.fps_low1)
-    .bind(m.extra.as_ref().map(|v| v.to_string()))
-    .execute(&state.db)
+    .bind(battery_pct)
+    .bind(battery_health_pct)
+    .bind(battery_cycles)
+    .bind(battery_state)
+    .bind(&m.extra)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -341,18 +574,19 @@ pub async fn download_agent(
     let _agent = authenticate_agent(&state, &headers).await?;
     let row: Option<(String, String, i64)> = sqlx::query_as(
         "SELECT path, filename, size FROM agent_versions
-         WHERE platform = ? AND arch = ? AND is_latest = 1 ORDER BY created_at DESC LIMIT 1",
+         WHERE platform = $1 AND arch = $2 AND is_latest = TRUE ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&platform)
     .bind(&arch)
     .fetch_optional(&state.db)
     .await?;
-    let (path, filename, _size) = row.ok_or_else(|| AppError::NotFound("no agent build available".into()))?;
+    let (path, filename, _size) =
+        row.ok_or_else(|| AppError::NotFound("no agent build available".into()))?;
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|e| AppError::NotFound(format!("agent binary unavailable: {e}")))?;
     let sha: Option<(String,)> = sqlx::query_as(
-        "SELECT sha256 FROM agent_versions WHERE path = ? ORDER BY created_at DESC LIMIT 1",
+        "SELECT sha256 FROM agent_versions WHERE path = $1 ORDER BY created_at DESC LIMIT 1",
     )
     .bind(&path)
     .fetch_optional(&state.db)
@@ -362,7 +596,9 @@ pub async fn download_agent(
     h.insert("content-type", "application/octet-stream".parse().unwrap());
     h.insert(
         "content-disposition",
-        format!("attachment; filename=\"{}\"", filename.replace('"', "")).parse().unwrap(),
+        format!("attachment; filename=\"{}\"", filename.replace('"', ""))
+            .parse()
+            .unwrap(),
     );
     if let Some((s,)) = sha {
         if let Ok(v) = s.parse() {
@@ -380,6 +616,123 @@ pub struct UpdateReport {
     pub success: bool,
     #[serde(default)]
     pub message: String,
+}
+
+pub async fn agent_latest_version(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let agent = authenticate_agent(&state, &headers).await?;
+    let row: Option<(String, String, String, i64, String)> = sqlx::query_as(
+        "SELECT version, sha256, filename, size, notes FROM agent_versions
+         WHERE platform = $1 AND arch = $2 AND is_latest = TRUE ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&agent.platform)
+    .bind(&agent.arch)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let latest = row.map(|(version, sha256, filename, size, notes)| UpdateInfo {
+        url: format!("/api/agent/download/{}/{}", agent.platform, agent.arch),
+        version,
+        sha256,
+        size: size as u64,
+        mandatory: false,
+        notes: format!("{notes} ({filename})"),
+    });
+    Ok(Json(json!({ "current_latest": latest })))
+}
+
+pub async fn download_package(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    let _agent = authenticate_agent(&state, &headers).await?;
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT file_path, filename, sha256 FROM software_packages WHERE id = $1 AND source_type = 'upload'",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (path, filename, sha256) =
+        row.ok_or_else(|| AppError::NotFound("software package file not found".into()))?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|e| AppError::NotFound(format!("package file unavailable: {e}")))?;
+    let mut res = Response::new(Body::from(bytes));
+    let h = res.headers_mut();
+    h.insert("content-type", "application/octet-stream".parse().unwrap());
+    h.insert(
+        "content-disposition",
+        format!("attachment; filename=\"{}\"", filename.replace('"', ""))
+            .parse()
+            .unwrap(),
+    );
+    if !sha256.is_empty() {
+        if let Ok(v) = sha256.parse() {
+            h.insert("x-checksum-sha256", v);
+        }
+    }
+    *res.status_mut() = StatusCode::OK;
+    Ok(res)
+}
+
+pub async fn report_task_result(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<openendpoint_common::TaskResultRequest>,
+) -> ApiResult<Value> {
+    let agent = authenticate_agent(&state, &headers).await?;
+    let now = openendpoint_common::now_ms();
+    let status = match body.status.trim().to_ascii_lowercase().as_str() {
+        "succeeded" | "ok" | "completed" => "succeeded",
+        _ => "failed",
+    };
+    let output: String = body.output.chars().take(8000).collect();
+
+    if body.kind == "deployment" {
+        sqlx::query(
+            "UPDATE deployment_jobs SET status = $1, output = $2, updated_at = $3
+             WHERE id = $4 AND agent_id = $5",
+        )
+        .bind(status)
+        .bind(&output)
+        .bind(now)
+        .bind(&body.id)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await?;
+        state.broadcast(json!({ "type": "deployments_changed" }));
+    } else {
+        sqlx::query(
+            "UPDATE remote_actions SET status = $1, output = $2, updated_at = $3
+             WHERE id = $4 AND agent_id = $5",
+        )
+        .bind(status)
+        .bind(&output)
+        .bind(now)
+        .bind(&body.id)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await?;
+        state.broadcast(json!({ "type": "remote_action", "agent_id": agent.id, "id": body.id }));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn ack_emergency(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<openendpoint_common::EmergencyAckRequest>,
+) -> ApiResult<Value> {
+    let _agent = authenticate_agent(&state, &headers).await?;
+    sqlx::query("UPDATE emergency_broadcasts SET ack_count = ack_count + 1 WHERE id = $1 AND status = 'active'")
+        .bind(&body.broadcast_id)
+        .execute(&state.db)
+        .await?;
+    state.broadcast(json!({ "type": "emergency_broadcast", "id": body.broadcast_id }));
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn update_status(
@@ -403,31 +756,44 @@ async fn handle_update_status(
     agent: &AgentRow,
     status: &UpdateStatus,
 ) -> Result<(), AppError> {
-    sqlx::query("UPDATE agents SET update_status = ?, pending_update = ? WHERE id = ?")
-        .bind(serde_json::to_string(status).unwrap_or_default())
-        .bind(if status.success { 0 } else { 1 })
+    let status_json = serde_json::to_value(status).unwrap_or(Value::Null);
+    sqlx::query("UPDATE agents SET update_status = $1, pending_update = $2 WHERE id = $3")
+        .bind(&status_json)
+        .bind(!status.success)
         .bind(&agent.id)
         .execute(&state.db)
         .await?;
     if status.success {
-        sqlx::query("UPDATE agents SET version = ? WHERE id = ?")
+        sqlx::query("UPDATE agents SET version = $1 WHERE id = $2")
             .bind(&status.to_version)
             .bind(&agent.id)
             .execute(&state.db)
             .await?;
     }
+    state
+        .cache
+        .del(&format!("oe:agent_auth:{}", agent.agent_key_hash))
+        .await;
     state.broadcast(json!({
         "type": "update_status",
         "agent_id": agent.id,
         "status": status,
     }));
-    tracing::info!(agent = %agent.name, from = %status.from_version, to = %status.to_version,
-        success = status.success, "agent update reported");
+    tracing::info!(
+        agent = %agent.name,
+        from = %status.from_version,
+        to = %status.to_version,
+        success = status.success,
+        "agent update reported"
+    );
     let _ = audit(
         state,
         "system",
         "agent.self_update",
-        &format!("{} {} -> {}: {}", agent.name, status.from_version, status.to_version, status.message),
+        &format!(
+            "{} {} -> {}: {}",
+            agent.name, status.from_version, status.to_version, status.message
+        ),
     )
     .await;
     Ok(())

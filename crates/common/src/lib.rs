@@ -1,4 +1,4 @@
-//! Shared wire types and constants used by the Phoenix server and agent.
+//! Shared wire types and constants used by the OpenEndpoint server and agent.
 //!
 //! Every timestamp is Unix epoch milliseconds (UTC) so that clients do not
 //! have to agree on a timezone. Power values are Watts, throughput is bytes
@@ -61,6 +61,15 @@ pub struct MetricsSample {
     pub fps_max: Option<f64>,
     #[serde(default)]
     pub fps_low1: Option<f64>,
+    /// Optional laptop battery telemetry (charge %, health/lifespan %, cycle count, state).
+    #[serde(default)]
+    pub battery_pct: Option<f64>,
+    #[serde(default)]
+    pub battery_health_pct: Option<f64>,
+    #[serde(default)]
+    pub battery_cycles: Option<i32>,
+    #[serde(default)]
+    pub battery_state: Option<String>,
     #[serde(default)]
     pub extra: Option<Value>,
 }
@@ -96,6 +105,26 @@ fn default_category() -> String {
     "system".into()
 }
 
+/// Hardware asset inventory snapshot reported periodically by an agent.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HardwareInventory {
+    /// List of network MAC entries, e.g. `{"interface":"eth0","mac":"AA:BB:CC:DD:EE:FF","ip":"10.0.0.5"}` or plain MAC strings.
+    #[serde(default)]
+    pub mac_addresses: Vec<Value>,
+    /// Full CPU model string, e.g. `Intel Core i7-13700 (16C/24T)`.
+    #[serde(default)]
+    pub cpu_model: Option<String>,
+    /// Human-readable RAM summary, e.g. `32 GB DDR5 (2x16 GB)`.
+    #[serde(default)]
+    pub ram_detail: Option<String>,
+    /// Physical storage drives, e.g. `{"model":"Samsung 980 PRO","kind":"M.2 NVMe","size_bytes":1000204886016}`.
+    #[serde(default)]
+    pub storage_drives: Vec<Value>,
+    /// Connected displays, e.g. `{"name":"Dell U2723QE","port":"DP","resolution":"3840x2160"}`.
+    #[serde(default)]
+    pub monitors: Vec<Value>,
+}
+
 /// Batch pushed by the agent. Metrics are usually one sample per interval; the
 /// server also accepts small backfills and logs in the same request.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -119,6 +148,9 @@ pub struct IngestRequest {
     pub backlog: Vec<MetricsSample>,
     #[serde(default)]
     pub logs: Vec<LogItem>,
+    /// Optional hardware inventory snapshot (MAC, CPU, RAM, HDD/SSD/M.2, Monitors).
+    #[serde(default)]
+    pub inventory: Option<HardwareInventory>,
     /// Optional update status from a previous self-update.
     #[serde(default)]
     pub update_status: Option<UpdateStatus>,
@@ -145,6 +177,74 @@ pub struct UpdateInfo {
     pub notes: String,
 }
 
+/// Remote admin command or portal action queued by the server for the agent.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentRemoteTask {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub command: String,
+}
+
+/// Software deployment job queued by the server for the agent.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentDeployTask {
+    pub id: String,
+    pub package_name: String,
+    #[serde(default)]
+    pub source_type: String,
+    #[serde(default)]
+    pub install_cmd: String,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub silent_args: String,
+}
+
+/// Active emergency screen takeover broadcast targeting this endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentEmergencyTask {
+    pub id: String,
+    pub title: String,
+    pub message: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub play_sound: bool,
+    #[serde(default)]
+    pub lock_input: bool,
+    #[serde(default)]
+    pub require_ack: bool,
+}
+
+/// Result reported back by the agent after executing a remote command or software deployment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskResultRequest {
+    /// "remote_action" | "deployment"
+    pub kind: String,
+    pub id: String,
+    /// "succeeded" | "failed"
+    pub status: String,
+    #[serde(default)]
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmergencyAckRequest {
+    pub broadcast_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LatestVersionResponse {
+    pub current_latest: Option<UpdateInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct IngestResponse {
     pub ok: bool,
@@ -155,6 +255,12 @@ pub struct IngestResponse {
     pub config: Option<AgentConfig>,
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub pending_actions: Vec<AgentRemoteTask>,
+    #[serde(default)]
+    pub pending_deployments: Vec<AgentDeployTask>,
+    #[serde(default)]
+    pub active_emergency: Option<AgentEmergencyTask>,
 }
 
 /// Runtime configuration handed down by the server on enrollment/ingest.

@@ -1,12 +1,12 @@
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
-//! One-time Windows installer for the Phoenix telemetry agent.
+//! One-time Windows installer for the OpenEndpoint agent.
 //! The agent binary is embedded at build time. The installer writes it to
-//! `C:\Program Files\Phoenix`, enrolls the machine against the supplied server,
-//! and registers the `PhoenixAgent` scheduled task so collection starts at boot.
+//! `C:\Program Files\OpenEndpoint`, enrolls the machine against the supplied server,
+//! and registers the `OpenEndpointAgent` scheduled task so collection starts at boot.
 //!
 //! Usage (elevated PowerShell):
-//!   Phoenix-Agent-Setup.exe --server https://phoenix.example.com --key phx_enroll_...
+//!   OpenEndpoint-Agent-Setup.exe --server https://openendpoint.example.com --key oe_enroll_...
 //!
 //! Double-clicking the installer prompts for the server URL and enrollment key.
 
@@ -14,11 +14,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const EMBEDDED_AGENT: &[u8] = include_bytes!(env!("PHOENIX_EMBEDDED_AGENT"));
-const AGENT_PRESENT: &str = env!("PHOENIX_EMBEDDED_AGENT_PRESENT");
-const AGENT_VERSION: &str = env!("PHOENIX_AGENT_VERSION");
+const EMBEDDED_AGENT: &[u8] = include_bytes!(env!("OPENENDPOINT_EMBEDDED_AGENT"));
+const AGENT_PRESENT: &str = env!("OPENENDPOINT_EMBEDDED_AGENT_PRESENT");
+const AGENT_VERSION: &str = env!("OPENENDPOINT_AGENT_VERSION");
 
-const TASK_NAME: &str = "PhoenixAgent";
+const TASK_NAME: &str = "OpenEndpointAgent";
 
 #[derive(Debug, Default, Clone)]
 struct Args {
@@ -95,13 +95,13 @@ fn parse_args() -> anyhow::Result<Args> {
 
 fn print_usage() {
     println!(
-        "Phoenix agent installer {AGENT_VERSION}\n\
+        "OpenEndpoint agent installer {AGENT_VERSION}\n\
          \n\
          Usage:\n\
-         \x20 Phoenix-Agent-Setup.exe --server <URL> --key <enrollment-key> [options]\n\
+         \x20 OpenEndpoint-Agent-Setup.exe --server <URL> --key <enrollment-key> [options]\n\
          \n\
          Options:\n\
-         \x20 --server, -s <URL>       Phoenix server base URL (http:// or https://)\n\
+         \x20 --server, -s <URL>       OpenEndpoint server base URL (http:// or https://)\n\
          \x20 --key, -k <KEY>          Enrollment key from Settings → Deployment\n\
          \x20 --name, -n <NAME>        Display name for this machine (default: hostname)\n\
          \x20 --tags, -t <a,b>         Comma separated tags\n\
@@ -135,13 +135,11 @@ fn run_windows(mut args: Args) {
 
     if AGENT_PRESENT != "1" {
         eprintln!(
-            "✗ this installer was built without an embedded agent binary.\n  Build phoenix-agent for x86_64-pc-windows-gnu and rebuild the installer."
+            "✗ this installer was built without an embedded agent binary.\n  Build openendpoint-agent for x86_64-pc-windows-gnu and rebuild the installer."
         );
         std::process::exit(1);
     }
 
-    // Ask for credentials before elevation so the UAC prompt appears once and
-    // the elevated child receives everything it needs on its command line.
     let needs_prompt = args.server.is_none() || args.key.is_none();
     if needs_prompt && args.silent {
         eprintln!("✗ --server and --key are required with --silent");
@@ -162,12 +160,12 @@ fn run_windows(mut args: Args) {
 
 #[cfg(windows)]
 fn install(args: &mut Args) -> anyhow::Result<()> {
-    println!("Phoenix agent installer {AGENT_VERSION}");
+    println!("OpenEndpoint agent installer {AGENT_VERSION}");
     println!("────────────────────────────────────────────");
 
     if args.interactive {
         if args.server.is_none() {
-            args.server = Some(prompt("Phoenix server URL", Some("http://localhost:5555"))?);
+            args.server = Some(prompt("OpenEndpoint server URL", Some("http://localhost:5555"))?);
         }
         if args.key.is_none() {
             args.key = Some(prompt("Enrollment key", None)?);
@@ -195,15 +193,14 @@ fn install(args: &mut Args) -> anyhow::Result<()> {
     std::fs::create_dir_all(&install_dir)?;
     std::fs::create_dir_all(&state)?;
 
-    println!("→ stopping any existing Phoenix agent");
+    println!("→ stopping any existing OpenEndpoint agent");
     stop_agent();
 
     println!("→ installing agent binary to {}", install_dir.display());
     let agent = write_agent(&install_dir)?;
 
-    // Keep a copy of the installer itself so Add/Remove Programs can uninstall.
     let current = std::env::current_exe()?;
-    let setup_copy = install_dir.join("phoenix-setup.exe");
+    let setup_copy = install_dir.join("openendpoint-setup.exe");
     if current != setup_copy {
         if let Err(err) = std::fs::copy(&current, &setup_copy) {
             println!("  (could not copy installer for uninstall entry: {err})");
@@ -232,7 +229,6 @@ fn install(args: &mut Args) -> anyhow::Result<()> {
     if let Err(err) = run_agent(&agent, &config, &enroll) {
         eprintln!("\n✗ enrollment failed: {err:#}");
         eprintln!("  Check the server URL and enrollment key, then run the installer again.");
-        // If an older configuration exists, bring the old agent back online.
         if config.is_file() {
             let _ = run_agent(
                 &agent,
@@ -243,29 +239,52 @@ fn install(args: &mut Args) -> anyhow::Result<()> {
         return Err(err);
     }
 
-    println!("→ registering the PhoenixAgent scheduled task");
+    println!("→ registering the OpenEndpointAgent scheduled task");
     run_agent(&agent, &config, &["install-service".to_string()])?;
 
+    let _ = create_ui_shortcut(&agent, &config);
     let _ = write_uninstall_entry(&install_dir, &agent);
 
     println!();
-    println!("✅ Phoenix agent installed and running.");
-    println!("   binary: {}", agent.display());
-    println!("   config: {}", config.display());
-    println!("   check:  Get-ScheduledTask -TaskName {TASK_NAME}");
-    println!("   logs:   {}", state.join("agent.log").display());
+    println!("✅ OpenEndpoint agent installed and running.");
+    println!("   binary:   {}", agent.display());
+    println!("   config:   {}", config.display());
+    println!("   agent UI: Start Menu → OpenEndpoint Agent (or run `openendpoint-agent.exe ui`)");
+    println!("   check:    Get-ScheduledTask -TaskName {TASK_NAME}");
+    println!("   logs:     {}", state.join("agent.log").display());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_ui_shortcut(agent: &Path, config: &Path) -> anyhow::Result<()> {
+    let ps = format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $lnk = Join-Path ([Environment]::GetFolderPath('CommonStartMenu')) 'Programs\\OpenEndpoint Agent.lnk'; \
+         $sc = $ws.CreateShortcut($lnk); \
+         $sc.TargetPath = '{}'; \
+         $sc.Arguments = '--config \"{}\" ui'; \
+         $sc.IconLocation = '{},0'; \
+         $sc.Description = 'openendpoint Agent Status & Updater'; \
+         $sc.Save()",
+        agent.to_string_lossy().replace('\'', "''"),
+        config.to_string_lossy().replace('\'', "''"),
+        agent.to_string_lossy().replace('\'', "''"),
+    );
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .status();
     Ok(())
 }
 
 #[cfg(windows)]
 fn uninstall(args: &Args) -> anyhow::Result<()> {
-    println!("Phoenix agent uninstaller");
+    println!("OpenEndpoint agent uninstaller");
     println!("────────────────────────────────────────────");
     let install_dir = install_dir();
-    let agent = install_dir.join("phoenix-agent.exe");
+    let agent = install_dir.join("openendpoint-agent.exe");
     let config = config_path();
 
-    println!("→ stopping the PhoenixAgent task");
+    println!("→ stopping the OpenEndpointAgent task");
     stop_agent();
     if agent.is_file() {
         let _ = run_agent(&agent, &config, &["uninstall-service".to_string()]);
@@ -275,15 +294,24 @@ fn uninstall(args: &Args) -> anyhow::Result<()> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Stop-ScheduledTask -TaskName 'PhoenixAgent' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'PhoenixAgent' -Confirm:$false -ErrorAction SilentlyContinue",
+                "Stop-ScheduledTask -TaskName 'OpenEndpointAgent' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'OpenEndpointAgent' -Confirm:$false -ErrorAction SilentlyContinue",
             ])
             .status();
     }
 
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('CommonStartMenu')) 'Programs\\OpenEndpoint Agent.lnk') -ErrorAction SilentlyContinue",
+        ])
+        .status();
+
     let _ = Command::new("reg.exe")
         .args([
             "delete",
-            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoenixAgent",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenEndpointAgent",
             "/f",
         ])
         .status();
@@ -291,44 +319,41 @@ fn uninstall(args: &Args) -> anyhow::Result<()> {
     if args.purge {
         println!("→ removing configuration, state and binaries");
         let _ = std::fs::remove_dir_all(state_dir());
-        // The running uninstaller may live inside install_dir, so remove it
-        // after this process exits.
         schedule_dir_removal(&install_dir);
     } else {
         println!("  configuration and state were kept (use --purge to delete them)");
     }
 
     println!();
-    println!("✅ Phoenix agent uninstalled.");
+    println!("✅ OpenEndpoint agent uninstalled.");
     Ok(())
 }
 
 #[cfg(windows)]
 fn install_dir() -> PathBuf {
-    std::env::var_os("PHOENIX_INSTALL_DIR")
+    std::env::var_os("OPENENDPOINT_INSTALL_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Phoenix"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\OpenEndpoint"))
 }
 
 #[cfg(windows)]
 fn state_dir() -> PathBuf {
-    std::env::var_os("PHOENIX_STATE_DIR")
+    std::env::var_os("OPENENDPOINT_STATE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\Phoenix"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\OpenEndpoint"))
 }
 
 #[cfg(windows)]
 fn config_path() -> PathBuf {
-    std::env::var_os("PHOENIX_CONFIG")
+    std::env::var_os("OPENENDPOINT_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| state_dir().join("agent.toml"))
 }
 
 #[cfg(windows)]
 fn write_agent(dir: &Path) -> anyhow::Result<PathBuf> {
-    let target = dir.join("phoenix-agent.exe");
-    let tmp = dir.join("phoenix-agent.exe.new");
-    // Ensure the previous binary is gone so a locked file cannot silently win.
+    let target = dir.join("openendpoint-agent.exe");
+    let tmp = dir.join("openendpoint-agent.exe.new");
     let _ = std::fs::remove_file(&tmp);
     std::fs::write(&tmp, EMBEDDED_AGENT)?;
     if target.exists() {
@@ -363,7 +388,7 @@ fn stop_agent() {
         .stderr(Stdio::null())
         .status();
     let _ = Command::new("taskkill.exe")
-        .args(["/F", "/IM", "phoenix-agent.exe"])
+        .args(["/F", "/IM", "openendpoint-agent.exe"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -452,27 +477,45 @@ fn prompt(label: &str, default: Option<&str>) -> anyhow::Result<String> {
 
 #[cfg(windows)]
 fn write_uninstall_entry(install_dir: &Path, agent: &Path) -> anyhow::Result<()> {
-    let setup = install_dir.join("phoenix-setup.exe");
+    let setup = install_dir.join("openendpoint-setup.exe");
     let uninstall = format!("\"{}\" --uninstall --purge", setup.display());
     let quiet = format!("\"{}\" --uninstall --purge --silent", setup.display());
     let entries: [(&str, &str, &str); 8] = [
-        ("DisplayName", "REG_SZ", "Phoenix Agent"),
+        ("DisplayName", "REG_SZ", "OpenEndpoint Agent"),
         ("DisplayVersion", "REG_SZ", AGENT_VERSION),
-        ("Publisher", "REG_SZ", "Phoenix"),
+        ("Publisher", "REG_SZ", "OpenEndpoint"),
         ("InstallLocation", "REG_SZ", &install_dir.to_string_lossy()),
         ("DisplayIcon", "REG_SZ", &agent.to_string_lossy()),
         ("UninstallString", "REG_SZ", &uninstall),
         ("QuietUninstallString", "REG_SZ", &quiet),
         ("NoModify", "REG_DWORD", "1"),
     ];
-    let key = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\PhoenixAgent";
+    let key = r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenEndpointAgent";
     for (name, ty, value) in entries {
-        let _ = Command::new("reg.exe")
+        let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('CommonStartMenu')) 'Programs\\OpenEndpoint Agent.lnk') -ErrorAction SilentlyContinue",
+        ])
+        .status();
+
+    let _ = Command::new("reg.exe")
             .args(["add", key, "/v", name, "/t", ty, "/d", value, "/f"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('CommonStartMenu')) 'Programs\\OpenEndpoint Agent.lnk') -ErrorAction SilentlyContinue",
+        ])
+        .status();
+
     let _ = Command::new("reg.exe")
         .args(["add", key, "/v", "NoRepair", "/t", "REG_DWORD", "/d", "1", "/f"])
         .stdout(Stdio::null())

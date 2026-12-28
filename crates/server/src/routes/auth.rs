@@ -1,5 +1,5 @@
 use crate::auth::{create_token, Claims};
-use crate::error::{ApiResult, AppError};
+use crate::error::AppError;
 use crate::state::{get_setting, SharedState};
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::SaltString;
@@ -19,6 +19,8 @@ pub struct Health {
     setup_required: bool,
     uptime_secs: u64,
     site_name: String,
+    database: &'static str,
+    redis: &'static str,
 }
 
 pub async fn health(State(state): State<SharedState>) -> Json<Health> {
@@ -26,16 +28,19 @@ pub async fn health(State(state): State<SharedState>) -> Json<Health> {
         .fetch_one(&state.db)
         .await
         .unwrap_or((0,));
+    let redis_status = state.cache.health_status().await;
     Json(Health {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         setup_required: count.0 == 0,
         uptime_secs: state.started.elapsed().as_secs(),
-        site_name: get_setting(&state.db, "site_name")
+        site_name: get_setting(&state, "site_name")
             .await
             .ok()
             .flatten()
-            .unwrap_or_else(|| "Phoenix".into()),
+            .unwrap_or_else(|| "OpenEndpoint".into()),
+        database: "postgresql",
+        redis: redis_status,
     })
 }
 
@@ -110,16 +115,19 @@ pub async fn setup(
         .map_err(AppError::internal)?
         .map_err(AppError::Internal)?;
     let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?,?,?,?,?)")
-        .bind(&id)
-        .bind(&username)
-        .bind(&hash)
-        .bind("admin")
-        .bind(phoenix_common::now_ms())
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, role, created_at, disabled)
+         VALUES ($1, $2, $3, $4, $5, FALSE)",
+    )
+    .bind(&id)
+    .bind(&username)
+    .bind(&hash)
+    .bind("admin")
+    .bind(openendpoint_common::now_ms())
+    .execute(&state.db)
+    .await?;
     let token = create_token(&state.jwt_secret, &id, &username, "admin")?;
-    state.broadcast(json!({"type":"user_created","username":username}));
+    state.broadcast(json!({"type": "user_created", "username": username}));
     Ok(Json(LoginResponse {
         id,
         token,
@@ -133,7 +141,7 @@ pub async fn login(
     Json(body): Json<Credentials>,
 ) -> Result<Json<LoginResponse>, AppError> {
     let row: Option<(String, String, String, String)> = sqlx::query_as(
-        "SELECT id, username, password_hash, role FROM users WHERE username = ? AND disabled = 0",
+        "SELECT id, username, password_hash, role FROM users WHERE username = $1 AND disabled = FALSE",
     )
     .bind(body.username.trim())
     .fetch_optional(&state.db)
@@ -148,8 +156,8 @@ pub async fn login(
     if !ok {
         return Err(AppError::Unauthorized("invalid username or password".into()));
     }
-    sqlx::query("UPDATE users SET last_login = ? WHERE id = ?")
-        .bind(phoenix_common::now_ms())
+    sqlx::query("UPDATE users SET last_login = $1 WHERE id = $2")
+        .bind(openendpoint_common::now_ms())
         .bind(&id)
         .execute(&state.db)
         .await?;
@@ -185,11 +193,14 @@ pub async fn change_password(
     if body.new_password.len() < 8 {
         return Err(AppError::bad("new password must be at least 8 characters"));
     }
-    let row: Option<(String,)> = sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
-        .bind(&claims.sub)
-        .fetch_optional(&state.db)
-        .await?;
-    let hash = row.ok_or_else(|| AppError::NotFound("user not found".into()))?.0;
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
+            .bind(&claims.sub)
+            .fetch_optional(&state.db)
+            .await?;
+    let hash = row
+        .ok_or_else(|| AppError::NotFound("user not found".into()))?
+        .0;
     let pw = body.current_password.clone();
     let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &hash))
         .await
@@ -202,14 +213,10 @@ pub async fn change_password(
         .await
         .map_err(AppError::internal)?
         .map_err(AppError::Internal)?;
-    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
         .bind(new_hash)
         .bind(&claims.sub)
         .execute(&state.db)
         .await?;
     Ok((StatusCode::OK, Json(json!({"ok": true}))))
-}
-
-pub async fn setup_guard(_: State<SharedState>) -> ApiResult<Value> {
-    Ok(Json(json!({})))
 }

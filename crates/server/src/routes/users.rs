@@ -21,9 +21,8 @@ fn normalise_role(role: &str) -> Option<&'static str> {
 async fn active_admin_count(state: &SharedState, exclude: Option<&str>) -> Result<i64, AppError> {
     let count: (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM users
-         WHERE role = 'admin' AND disabled = 0 AND (? IS NULL OR id != ?)",
+         WHERE role = 'admin' AND disabled = FALSE AND ($1::text IS NULL OR id != $1)",
     )
-    .bind(exclude)
     .bind(exclude)
     .fetch_one(&state.db)
     .await?;
@@ -37,7 +36,7 @@ pub async fn list_users(
     require_admin(&claims)?;
     let rows = sqlx::query(
         "SELECT id, username, role, created_at, last_login, disabled
-         FROM users ORDER BY username COLLATE NOCASE",
+         FROM users ORDER BY LOWER(username)",
     )
     .fetch_all(&state.db)
     .await?;
@@ -46,12 +45,12 @@ pub async fn list_users(
         .map(|r| {
             use sqlx::Row;
             json!({
-                "id": r.get::<String,_>("id"),
-                "username": r.get::<String,_>("username"),
-                "role": r.get::<String,_>("role"),
-                "created_at": r.get::<i64,_>("created_at"),
-                "last_login": r.get::<Option<i64>,_>("last_login"),
-                "disabled": r.get::<i64,_>("disabled") != 0,
+                "id": r.get::<String, _>("id"),
+                "username": r.get::<String, _>("username"),
+                "role": r.get::<String, _>("role"),
+                "created_at": r.get::<i64, _>("created_at"),
+                "last_login": r.get::<Option<i64>, _>("last_login"),
+                "disabled": r.get::<bool, _>("disabled"),
             })
         })
         .collect();
@@ -94,7 +93,7 @@ pub async fn create_user(
     let role = normalise_role(&body.role)
         .ok_or_else(|| AppError::bad(format!("role must be one of {}", ROLES.join(", "))))?;
 
-    let existing: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE username = ?")
+    let existing: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users WHERE username = $1")
         .bind(&username)
         .fetch_one(&state.db)
         .await?;
@@ -106,18 +105,24 @@ pub async fn create_user(
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO users (id, username, password_hash, role, created_at, disabled)
-         VALUES (?,?,?,?,?,0)",
+         VALUES ($1, $2, $3, $4, $5, FALSE)",
     )
     .bind(&id)
     .bind(&username)
     .bind(&hash)
     .bind(role)
-    .bind(phoenix_common::now_ms())
+    .bind(openendpoint_common::now_ms())
     .execute(&state.db)
     .await?;
 
-    audit(&state, &claims.username, "user.create", &format!("{username} ({role})")).await;
-    state.broadcast(json!({"type":"users_changed"}));
+    audit(
+        &state,
+        &claims.username,
+        "user.create",
+        &format!("{username} ({role})"),
+    )
+    .await;
+    state.broadcast(json!({"type": "users_changed"}));
     Ok((
         axum::http::StatusCode::CREATED,
         Json(json!({"ok": true, "id": id})),
@@ -138,8 +143,8 @@ pub async fn update_user(
     Json(body): Json<UserPatch>,
 ) -> ApiResult<Value> {
     require_admin(&claims)?;
-    let row: Option<(String, String, i64)> =
-        sqlx::query_as("SELECT username, role, disabled FROM users WHERE id = ?")
+    let row: Option<(String, String, bool)> =
+        sqlx::query_as("SELECT username, role, disabled FROM users WHERE id = $1")
             .bind(&id)
             .fetch_optional(&state.db)
             .await?;
@@ -152,11 +157,12 @@ pub async fn update_user(
             .ok_or_else(|| AppError::bad(format!("role must be one of {}", ROLES.join(", "))))?,
         None => current_role.as_str(),
     };
-    let next_disabled = body.disabled.unwrap_or(current_disabled != 0);
+    let next_disabled = body.disabled.unwrap_or(current_disabled);
 
-    let was_active_admin = current_role == "admin" && current_disabled == 0;
+    let was_active_admin = current_role == "admin" && !current_disabled;
     let stays_active_admin = next_role == "admin" && !next_disabled;
-    if was_active_admin && !stays_active_admin && active_admin_count(&state, Some(&id)).await? == 0 {
+    if was_active_admin && !stays_active_admin && active_admin_count(&state, Some(&id)).await? == 0
+    {
         return Err(AppError::bad(
             "at least one active administrator account is required",
         ));
@@ -167,20 +173,21 @@ pub async fn update_user(
             return Err(AppError::bad("password must be at least 8 characters"));
         }
         let hash = hash_password_blocking(password).await?;
-        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
             .bind(hash)
             .bind(&id)
             .execute(&state.db)
             .await?;
     }
 
-    sqlx::query("UPDATE users SET role = ?, disabled = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET role = $1, disabled = $2 WHERE id = $3")
         .bind(next_role)
-        .bind(if next_disabled { 1 } else { 0 })
+        .bind(next_disabled)
         .bind(&id)
         .execute(&state.db)
         .await?;
 
+    state.cache.del(&format!("oe:user:{id}")).await;
     audit(
         &state,
         &claims.username,
@@ -188,7 +195,7 @@ pub async fn update_user(
         &format!("{username} role={next_role} disabled={next_disabled}"),
     )
     .await;
-    state.broadcast(json!({"type":"users_changed"}));
+    state.broadcast(json!({"type": "users_changed"}));
     Ok(Json(json!({"ok": true})))
 }
 
@@ -201,24 +208,25 @@ pub async fn delete_user(
     if id == claims.sub {
         return Err(AppError::bad("you cannot delete your own account"));
     }
-    let row: Option<(String, String, i64)> =
-        sqlx::query_as("SELECT username, role, disabled FROM users WHERE id = ?")
+    let row: Option<(String, String, bool)> =
+        sqlx::query_as("SELECT username, role, disabled FROM users WHERE id = $1")
             .bind(&id)
             .fetch_optional(&state.db)
             .await?;
     let Some((username, role, disabled)) = row else {
         return Err(AppError::NotFound("user not found".into()));
     };
-    if role == "admin" && disabled == 0 && active_admin_count(&state, Some(&id)).await? == 0 {
+    if role == "admin" && !disabled && active_admin_count(&state, Some(&id)).await? == 0 {
         return Err(AppError::bad(
             "at least one active administrator account is required",
         ));
     }
-    sqlx::query("DELETE FROM users WHERE id = ?")
+    sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(&id)
         .execute(&state.db)
         .await?;
+    state.cache.del(&format!("oe:user:{id}")).await;
     audit(&state, &claims.username, "user.delete", &username).await;
-    state.broadcast(json!({"type":"users_changed"}));
+    state.broadcast(json!({"type": "users_changed"}));
     Ok(Json(json!({"ok": true})))
 }

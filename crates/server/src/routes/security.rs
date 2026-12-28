@@ -1,7 +1,7 @@
+use crate::alerts::RuleRow;
 use crate::auth::{require_admin, require_operator, Claims};
 use crate::error::{ApiResult, AppError};
 use crate::routes::agents::audit;
-use crate::alerts::RuleRow;
 use crate::state::SharedState;
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
@@ -29,30 +29,31 @@ pub async fn list_alerts(
     let offset = q.offset.unwrap_or(0).max(0);
 
     let total: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM alerts al WHERE (? = '' OR al.status = ?)
-         AND (? = '' OR al.severity = ?) AND (? IS NULL OR al.agent_id = ?)",
+        "SELECT COUNT(*) FROM alerts al
+         WHERE ($1 = '' OR al.status = $1)
+           AND ($2 = '' OR al.severity = $2)
+           AND ($3::text IS NULL OR al.agent_id = $3)",
     )
     .bind(&status)
-    .bind(&status)
     .bind(&severity)
-    .bind(&severity)
-    .bind(&agent)
     .bind(&agent)
     .fetch_one(&state.db)
     .await?;
 
     let rows = sqlx::query(
-        "SELECT al.*, a.name agent_name, a.hostname agent_hostname
-         FROM alerts al LEFT JOIN agents a ON a.id = al.agent_id
-         WHERE (? = '' OR al.status = ?) AND (? = '' OR al.severity = ?)
-           AND (? IS NULL OR al.agent_id = ?)
-         ORDER BY al.created_at DESC LIMIT ? OFFSET ?",
+        "SELECT al.id, al.agent_id, al.rule_id, al.severity, al.title, al.message, al.status,
+                al.created_at, al.acknowledged_at, al.resolved_at, al.resolved_by, al.resolution_note, al.meta,
+                a.name AS agent_name, a.hostname AS agent_hostname
+         FROM alerts al
+         LEFT JOIN agents a ON a.id = al.agent_id
+         WHERE ($1 = '' OR al.status = $1)
+           AND ($2 = '' OR al.severity = $2)
+           AND ($3::text IS NULL OR al.agent_id = $3)
+         ORDER BY al.created_at DESC
+         LIMIT $4 OFFSET $5",
     )
     .bind(&status)
-    .bind(&status)
     .bind(&severity)
-    .bind(&severity)
-    .bind(&agent)
     .bind(&agent)
     .bind(limit)
     .bind(offset)
@@ -64,27 +65,27 @@ pub async fn list_alerts(
         .map(|r| {
             use sqlx::Row;
             json!({
-                "id": r.get::<String,_>("id"),
-                "agent_id": r.get::<Option<String>,_>("agent_id"),
-                "agent_name": r.get::<Option<String>,_>("agent_name"),
-                "agent_hostname": r.get::<Option<String>,_>("agent_hostname"),
-                "rule_id": r.get::<Option<String>,_>("rule_id"),
-                "severity": r.get::<String,_>("severity"),
-                "title": r.get::<String,_>("title"),
-                "message": r.get::<String,_>("message"),
-                "status": r.get::<String,_>("status"),
-                "created_at": r.get::<i64,_>("created_at"),
-                "acknowledged_at": r.get::<Option<i64>,_>("acknowledged_at"),
-                "resolved_at": r.get::<Option<i64>,_>("resolved_at"),
-                "resolved_by": r.get::<Option<String>,_>("resolved_by"),
-                "resolution_note": r.get::<Option<String>,_>("resolution_note"),
-                "meta": r.get::<Option<String>,_>("meta").and_then(|m| serde_json::from_str::<Value>(&m).ok()),
+                "id": r.get::<String, _>("id"),
+                "agent_id": r.get::<Option<String>, _>("agent_id"),
+                "agent_name": r.get::<Option<String>, _>("agent_name"),
+                "agent_hostname": r.get::<Option<String>, _>("agent_hostname"),
+                "rule_id": r.get::<Option<String>, _>("rule_id"),
+                "severity": r.get::<String, _>("severity"),
+                "title": r.get::<String, _>("title"),
+                "message": r.get::<String, _>("message"),
+                "status": r.get::<String, _>("status"),
+                "created_at": r.get::<i64, _>("created_at"),
+                "acknowledged_at": r.get::<Option<i64>, _>("acknowledged_at"),
+                "resolved_at": r.get::<Option<i64>, _>("resolved_at"),
+                "resolved_by": r.get::<Option<String>, _>("resolved_by"),
+                "resolution_note": r.get::<Option<String>, _>("resolution_note"),
+                "meta": r.get::<Option<Value>, _>("meta"),
             })
         })
         .collect();
 
     let counts = sqlx::query(
-        "SELECT severity, COUNT(*) n FROM alerts WHERE status = 'open' GROUP BY severity",
+        "SELECT severity, COUNT(*)::bigint AS n FROM alerts WHERE status = 'open' GROUP BY severity",
     )
     .fetch_all(&state.db)
     .await?
@@ -95,27 +96,9 @@ pub async fn list_alerts(
     })
     .collect::<std::collections::HashMap<String, i64>>();
 
-    Ok(Json(json!({"alerts": alerts, "total": total.0, "open_counts": counts})))
-}
-
-async fn set_status(
-    state: &SharedState,
-    id: &str,
-    status: &str,
-    column: &str,
-) -> Result<(), AppError> {
-    let sql = format!("UPDATE alerts SET status = ?, {column} = ? WHERE id = ?");
-    let res = sqlx::query(&sql)
-        .bind(status)
-        .bind(phoenix_common::now_ms())
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(AppError::NotFound("alert not found".into()));
-    }
-    state.broadcast(json!({"type":"alert_updated","alert_id":id,"status":status}));
-    Ok(())
+    Ok(Json(
+        json!({"alerts": alerts, "total": total.0, "open_counts": counts}),
+    ))
 }
 
 pub async fn ack_alert(
@@ -124,8 +107,18 @@ pub async fn ack_alert(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     require_operator(&claims)?;
-    set_status(&state, &id, "acknowledged", "acknowledged_at").await?;
+    let res = sqlx::query(
+        "UPDATE alerts SET status = 'acknowledged', acknowledged_at = $1 WHERE id = $2",
+    )
+    .bind(openendpoint_common::now_ms())
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("alert not found".into()));
+    }
     audit(&state, &claims.username, "alert.ack", &id).await;
+    state.broadcast(json!({"type": "alert_updated", "alert_id": id, "status": "acknowledged"}));
     Ok(Json(json!({"ok": true})))
 }
 
@@ -149,10 +142,10 @@ pub async fn resolve_alert(
         return Err(AppError::bad("resolution note is limited to 4000 characters"));
     }
     let res = sqlx::query(
-        "UPDATE alerts SET status = 'resolved', resolved_at = ?, resolved_by = ?, resolution_note = ?
-         WHERE id = ?",
+        "UPDATE alerts SET status = 'resolved', resolved_at = $1, resolved_by = $2, resolution_note = $3
+         WHERE id = $4",
     )
-    .bind(phoenix_common::now_ms())
+    .bind(openendpoint_common::now_ms())
     .bind(&claims.username)
     .bind(&note)
     .bind(&id)
@@ -168,13 +161,28 @@ pub async fn resolve_alert(
         &format!("{id} note={note}"),
     )
     .await;
-    state.broadcast(json!({"type":"alert_updated","alert_id":id,"status":"resolved"}));
+    state.broadcast(json!({"type": "alert_updated", "alert_id": id, "status": "resolved"}));
     Ok(Json(json!({"ok": true})))
 }
 
 const RULE_KINDS: &[&str] = &[
-    "cpu", "memory", "cpu_temp", "gpu_temp", "gpu_pct", "cpu_power", "gpu_power",
-    "system_power", "disk", "fps_low1", "security_log", "error_log", "agent_offline",
+    "cpu",
+    "memory",
+    "cpu_temp",
+    "gpu_temp",
+    "gpu_pct",
+    "cpu_power",
+    "gpu_power",
+    "system_power",
+    "disk",
+    "fps_low1",
+    "security_log",
+    "error_log",
+    "inventory_change",
+    "software_change",
+    "remote_access",
+    "deployment_failed",
+    "agent_offline",
 ];
 const OPERATORS: &[&str] = &["gt", "gte", "lt", "lte"];
 const SEVERITIES: &[&str] = &["info", "warning", "error", "critical", "security"];
@@ -203,10 +211,18 @@ pub struct RuleInput {
     #[serde(default = "default_enabled")]
     pub telegram: bool,
 }
-fn default_op() -> String { "gt".into() }
-fn default_sev() -> String { "warning".into() }
-fn default_cooldown() -> i64 { 600 }
-fn default_enabled() -> bool { true }
+fn default_op() -> String {
+    "gt".into()
+}
+fn default_sev() -> String {
+    "warning".into()
+}
+fn default_cooldown() -> i64 {
+    600
+}
+fn default_enabled() -> bool {
+    true
+}
 
 fn validate_rule(r: &RuleInput) -> Result<(), AppError> {
     if r.name.trim().is_empty() {
@@ -236,8 +252,8 @@ pub async fn create_rule(
     validate_rule(&body)?;
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO alert_rules (id,name,kind,operator,threshold,severity,cooldown_secs,enabled,agent_id,telegram,created_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO alert_rules (id, name, kind, operator, threshold, severity, cooldown_secs, enabled, agent_id, telegram, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(&id)
     .bind(body.name.trim())
@@ -246,14 +262,14 @@ pub async fn create_rule(
     .bind(body.threshold)
     .bind(&body.severity)
     .bind(body.cooldown_secs.clamp(10, 86_400))
-    .bind(if body.enabled { 1 } else { 0 })
+    .bind(body.enabled)
     .bind(&body.agent_id)
-    .bind(if body.telegram { 1 } else { 0 })
-    .bind(phoenix_common::now_ms())
+    .bind(body.telegram)
+    .bind(openendpoint_common::now_ms())
     .execute(&state.db)
     .await?;
     audit(&state, &claims.username, "rule.create", &id).await;
-    state.broadcast(json!({"type":"rules_changed"}));
+    state.broadcast(json!({"type": "rules_changed"}));
     Ok((axum::http::StatusCode::CREATED, Json(json!({"id": id}))))
 }
 
@@ -288,23 +304,23 @@ pub async fn update_rule(
     }
     let res = sqlx::query(
         "UPDATE alert_rules SET
-            name = COALESCE(?, name),
-            operator = COALESCE(?, operator),
-            threshold = COALESCE(?, threshold),
-            severity = COALESCE(?, severity),
-            cooldown_secs = COALESCE(?, cooldown_secs),
-            enabled = COALESCE(?, enabled),
-            telegram = COALESCE(?, telegram),
-            agent_id = COALESCE(?, agent_id)
-         WHERE id = ?",
+            name = COALESCE($1, name),
+            operator = COALESCE($2, operator),
+            threshold = COALESCE($3, threshold),
+            severity = COALESCE($4, severity),
+            cooldown_secs = COALESCE($5, cooldown_secs),
+            enabled = COALESCE($6, enabled),
+            telegram = COALESCE($7, telegram),
+            agent_id = COALESCE($8, agent_id)
+         WHERE id = $9",
     )
     .bind(&body.name)
     .bind(&body.operator)
     .bind(body.threshold)
     .bind(&body.severity)
     .bind(body.cooldown_secs.map(|c| c.clamp(10, 86_400)))
-    .bind(body.enabled.map(|b| if b { 1 } else { 0 }))
-    .bind(body.telegram.map(|b| if b { 1 } else { 0 }))
+    .bind(body.enabled)
+    .bind(body.telegram)
     .bind(&body.agent_id)
     .bind(&id)
     .execute(&state.db)
@@ -313,7 +329,7 @@ pub async fn update_rule(
         return Err(AppError::NotFound("rule not found".into()));
     }
     audit(&state, &claims.username, "rule.update", &id).await;
-    state.broadcast(json!({"type":"rules_changed"}));
+    state.broadcast(json!({"type": "rules_changed"}));
     Ok(Json(json!({"ok": true})))
 }
 
@@ -323,11 +339,49 @@ pub async fn delete_rule(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     require_admin(&claims)?;
-    sqlx::query("DELETE FROM alert_rules WHERE id = ?")
+    sqlx::query("DELETE FROM alert_rules WHERE id = $1")
         .bind(&id)
         .execute(&state.db)
         .await?;
     audit(&state, &claims.username, "rule.delete", &id).await;
-    state.broadcast(json!({"type":"rules_changed"}));
+    state.broadcast(json!({"type": "rules_changed"}));
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct BulkRuleToggle {
+    pub ids: Vec<String>,
+    pub enabled: Option<bool>,
+    pub telegram: Option<bool>,
+}
+
+pub async fn bulk_toggle_rules(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<BulkRuleToggle>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+    if body.ids.is_empty() {
+        return Err(AppError::bad("at least one rule id is required"));
+    }
+    let res = sqlx::query(
+        "UPDATE alert_rules SET
+            enabled = COALESCE($1, enabled),
+            telegram = COALESCE($2, telegram)
+         WHERE id = ANY($3)",
+    )
+    .bind(body.enabled)
+    .bind(body.telegram)
+    .bind(&body.ids)
+    .execute(&state.db)
+    .await?;
+    audit(
+        &state,
+        &claims.username,
+        "rule.bulk_toggle",
+        &format!("count={} enabled={:?} telegram={:?}", res.rows_affected(), body.enabled, body.telegram),
+    )
+    .await;
+    state.broadcast(json!({"type": "rules_changed"}));
+    Ok(Json(json!({"ok": true, "updated": res.rows_affected()})))
 }

@@ -36,7 +36,7 @@ async fn handle(
     let hello = serde_json::json!({
         "type": "hello",
         "user": username,
-        "server_time": phoenix_common::now_ms(),
+        "server_time": openendpoint_common::now_ms(),
     });
     sender.send(Message::Text(hello.to_string().into())).await?;
     loop {

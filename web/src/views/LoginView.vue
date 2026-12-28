@@ -6,6 +6,7 @@ import Icon from '../components/Icon.vue'
 import { api, ApiError } from '../api'
 import { setSession } from '../session'
 import { startLive } from '../live'
+import { theme, toggleTheme } from '../theme'
 
 const router = useRouter()
 const route = useRoute()
@@ -14,16 +15,16 @@ const password = ref('')
 const loading = ref(false)
 const error = ref('')
 const setupRequired = ref(false)
-const siteName = ref('Phoenix')
+const siteName = ref('openendpoint')
 
 onMounted(async () => {
   try {
     const health = await api<{ setup_required: boolean; site_name: string }>('/health')
     setupRequired.value = health.setup_required
-    siteName.value = health.site_name || 'Phoenix'
+    siteName.value = health.site_name || 'openendpoint'
     if (health.setup_required) router.replace('/setup')
   } catch {
-    error.value = 'Cannot reach the Phoenix server.'
+    error.value = 'Cannot reach the openendpoint server.'
   }
 })
 
@@ -58,39 +59,44 @@ async function submit() {
         <div class="auth-logo">
           <Logo />
           <div>
-            <div class="brand-name">PHOENIX</div>
-            <div class="brand-sub">Telemetry · Security</div>
+            <div class="brand-name">openendpoint</div>
+            <div class="brand-sub">endpoint cybersecurity</div>
           </div>
         </div>
         <h1 class="auth-hero-title">
-          Observe every watt.<br />
-          <em>Catch every threat.</em>
+          Unified endpoint visibility.<br />
+          <em>Modular security reporting.</em>
         </h1>
         <p class="auth-hero-text">
-          A single pane of glass for PC and server fleets — live power draw, thermals, network activity,
-          security events, and cost analytics, streamed from lightweight native agents.
+          A multi-tool control plane for IT security endpoint reporting across your Windows and Linux fleet —
+          hardware monitoring, computer log recording, alerting, and cost analytics without antivirus bloat.
         </p>
         <div class="auth-features">
-          <div class="auth-feature"><Icon name="bolt" /> Power &amp; energy tracking</div>
-          <div class="auth-feature"><Icon name="shield" /> Security log intelligence</div>
-          <div class="auth-feature"><Icon name="activity" /> Live hardware telemetry</div>
-          <div class="auth-feature"><Icon name="send" /> Telegram alerting</div>
-          <div class="auth-feature"><Icon name="chart" /> Custom analysis studio</div>
-          <div class="auth-feature"><Icon name="file" /> Weekly &amp; monthly reports</div>
+          <div class="auth-feature"><Icon name="cpu" /> Tool 1 · Hardware &amp; Energy</div>
+          <div class="auth-feature"><Icon name="terminal" /> Tool 2 · Logs</div>
+          <div class="auth-feature"><Icon name="box" /> Tool 3 · Computer Inventory</div>
+          <div class="auth-feature"><Icon name="monitor" /> Tool 4 · Remote &amp; Software</div>
+          <div class="auth-feature"><Icon name="bell" /> Tool 5 · Alerting</div>
+          <div class="auth-feature"><Icon name="file" /> Tool 6 · Reporting</div>
         </div>
       </div>
-      <div class="faint" style="position: relative; z-index: 2; font-size: 11px; letter-spacing: 0.12em">
-        PHOENIX CORE · RUST + VUE
+      <div class="faint" style="position: relative; z-index: 2; font-size: 11px; letter-spacing: 0.08em">
+        openendpoint · endpoint cybersecurity
       </div>
     </section>
 
     <section class="auth-form-side">
+      <div class="auth-theme-corner">
+        <button class="btn btn-icon theme-toggle" :title="theme.mode === 'light' ? 'Switch to dark mode' : 'Switch to light mode'" @click="toggleTheme">
+          <Icon :name="theme.mode === 'light' ? 'moon' : 'sun'" :size="16" />
+        </button>
+      </div>
       <div class="auth-card">
         <div class="auth-logo">
           <Logo />
           <div>
-            <div class="brand-name">PHOENIX</div>
-            <div class="brand-sub">{{ siteName }}</div>
+            <div class="brand-name">openendpoint</div>
+            <div class="brand-sub">endpoint cybersecurity</div>
           </div>
         </div>
         <h2 class="auth-title">Welcome back</h2>
@@ -125,11 +131,11 @@ async function submit() {
           <RouterLink to="/setup">Create the administrator account →</RouterLink>
         </p>
         <p v-else class="auth-note">
-          Phoenix stores credentials locally with Argon2 hashing. Session tokens expire after 7 days.
+          OpenEndpoint stores credentials in PostgreSQL with Argon2 hashing. Session tokens expire after 7 days.
         </p>
         <p class="auth-note" style="margin-top: 6px">
-          Lost access? Set <code>PHOENIX_ADMIN_PASSWORD</code> and
-          <code>PHOENIX_ADMIN_SYNC=true</code> in <code>.env</code>, then run
+          Lost access? Set <code>OPENENDPOINT_ADMIN_PASSWORD</code> and
+          <code>OPENENDPOINT_ADMIN_SYNC=true</code> in <code>.env</code>, then run
           <code>docker compose up -d</code>.
         </p>
       </div>

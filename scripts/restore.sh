@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Replace the live Phoenix database with a backup produced by scripts/backup.sh
-# (or by the automatic /data/backups snapshots).
+# Restore the OpenEndpoint PostgreSQL database from a backup produced by scripts/backup.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [ "$#" -ne 1 ]; then
-  echo "usage: $0 <path-to-backup.db>" >&2
+  echo "usage: $0 <path-to-backup.sql.gz|backup.sql>" >&2
   exit 1
 fi
 
@@ -15,7 +14,12 @@ if [ ! -f "$backup" ]; then
   exit 1
 fi
 
-echo "This will replace the current Phoenix database with:"
+if ! docker compose ps --status running --services | grep -qx postgres; then
+  echo "PostgreSQL container is not running. Start it with: docker compose up -d postgres" >&2
+  exit 1
+fi
+
+echo "This will replace the current OpenEndpoint PostgreSQL database with:"
 echo "  $backup"
 read -r -p "Type 'restore' to continue: " answer
 if [ "$answer" != "restore" ]; then
@@ -23,15 +27,16 @@ if [ "$answer" != "restore" ]; then
   exit 1
 fi
 
-docker compose stop phoenix
-docker run --rm \
-  -v phoenix_phoenix-data:/data \
-  -v "$backup":/restore.db:ro \
-  alpine sh -c '
-    cp /restore.db /data/phoenix.db
-    rm -f /data/phoenix.db-wal /data/phoenix.db-shm
-    chown 10001:10001 /data/phoenix.db
-  '
-docker compose start phoenix
+PG_USER="${POSTGRES_USER:-openendpoint}"
+PG_DB="${POSTGRES_DB:-openendpoint}"
 
-echo "Restored. Follow the logs with: docker compose logs -f phoenix"
+docker compose stop openendpoint || true
+if [[ "$backup" == *.gz ]]; then
+  gunzip -c "$backup" | docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB"
+else
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" < "$backup"
+fi
+docker compose exec -T redis redis-cli FLUSHDB >/dev/null 2>&1 || true
+docker compose start openendpoint
+
+echo "Restored. Follow the logs with: docker compose logs -f openendpoint"

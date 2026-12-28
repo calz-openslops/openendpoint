@@ -4,14 +4,14 @@ post_install() {
   fi
   cat <<'MSG'
 
-Phoenix agent installed.
+OpenEndpoint agent installed.
 
 Enroll this machine:
-  sudo phoenix-agent enroll --server https://your-phoenix-server --key phx_enroll_...
+  sudo openendpoint-agent enroll --server https://your-openendpoint-server --key oe_enroll_...
 
 Then start it at boot:
-  sudo phoenix-agent install-service
-  # or: sudo systemctl enable --now phoenix-agent
+  sudo openendpoint-agent install-service
+  # or: sudo systemctl enable --now openendpoint-agent
 
 MSG
 }
@@ -22,7 +22,7 @@ post_upgrade() {
 
 pre_remove() {
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now phoenix-agent >/dev/null 2>&1 || true
+    systemctl disable --now openendpoint-agent >/dev/null 2>&1 || true
     systemctl daemon-reload || true
   fi
 }

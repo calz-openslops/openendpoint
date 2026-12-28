@@ -1,338 +1,346 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { RouterLink } from 'vue-router'
-import StatCard from '../components/StatCard.vue'
-import PhoenixChart from '../components/PhoenixChart.vue'
-import SeverityBadge from '../components/SeverityBadge.vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { onLive } from '../live'
-import { baseOption, lineSeries, timeAxis, valueAxis, tooltipTimeFormatter, COLORS } from '../charts'
-import {
-  fmtNumber, fmtPct, fmtW, fmtEnergy, money, fmtTime, relative, fmtTemp, fmtBytes, fmtBps, initials,
-} from '../utils'
+import { fmtBytes, fmtPct, fmtTemp, fmtW, initials, relative } from '../utils'
 import type { Agent } from '../types'
 
-interface SeriesPoint {
-  ts: number
-  cpu_pct: number | null
-  mem_pct: number | null
-  cpu_temp_c: number | null
-  gpu_temp_c: number | null
-  gpu_pct: number | null
-  cpu_power_w: number | null
-  gpu_power_w: number | null
-  system_power_w: number | null
-  net_rx_bps: number | null
-  net_tx_bps: number | null
-  fps_avg: number | null
-}
+type SortKey = 'name' | 'cpu_pct' | 'mem_pct' | 'gpu_pct' | 'system_power_w' | 'battery_health_pct' | 'online'
 
-interface DashboardData {
-  range: { from: number; to: number }
-  summary: {
-    cpu_pct: number | null
-    mem_pct: number | null
-    system_power_w: number | null
-    cpu_temp_max: number | null
-    gpu_temp_max: number | null
-    samples: number
-    energy_kwh: number
-    cost: number
-    currency: string
-    electricity_rate: number
-    agents_online: number
-    agents_total: number
-    open_alerts: number
-    security_events: number
-  }
-  series: SeriesPoint[]
-  alerts: Array<{ id: string; severity: string; title: string; message: string; status: string; created_at: number; agent_name: string | null }>
-  threats: Array<{ id: number; ts: number; severity: string; category: string; source: string; message: string; agent_name: string | null }>
-  top_agents: Array<{ id: string; name: string; hostname: string; os: string; online: boolean; cpu_pct: number | null; mem_pct: number | null; cpu_temp_c: number | null; gpu_temp_c: number | null; system_power_w: number | null }>
-}
+const route = useRoute()
+const router = useRouter()
 
-const data = ref<DashboardData | null>(null)
 const agents = ref<Agent[]>([])
-const range = ref(24)
-const agentFilter = ref('')
 const loading = ref(true)
 const refreshing = ref(false)
 const error = ref('')
+const search = ref('')
+const statusFilter = ref<'all' | 'online' | 'offline'>('all')
+const sortKey = ref<SortKey>('name')
+const sortDir = ref<'asc' | 'desc'>('asc')
 const updatedAt = ref(0)
-const selectedAgent = computed(() => agents.value.find((a) => a.id === agentFilter.value))
+
 let liveOff: (() => void) | undefined
-let debounce: number | undefined
+let syncTimer: number | undefined
 
 async function load(quiet = false) {
   if (!quiet) loading.value = true
   else refreshing.value = true
   error.value = ''
   try {
-    const query = new URLSearchParams({ hours: String(range.value) })
-    if (agentFilter.value) query.set('agent_id', agentFilter.value)
-    const [dash, fleet] = await Promise.all([
-      api<DashboardData>(`/dashboard?${query.toString()}`),
-      api<{ agents: Agent[] }>('/agents'),
-    ])
-    data.value = dash
-    agents.value = fleet.agents
+    const res = await api<{ agents: Agent[] }>('/agents')
+    agents.value = res.agents
     updatedAt.value = Date.now()
   } catch (e: any) {
-    error.value = e?.message || 'Could not load dashboard'
+    error.value = e?.message || 'Could not load computers'
   } finally {
     loading.value = false
     refreshing.value = false
   }
 }
 
-function setRange(hours: number) {
-  range.value = hours
-  load(true)
+function toggleSort(key: SortKey) {
+  if (sortKey.value === key) {
+    sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+  } else {
+    sortKey.value = key
+    sortDir.value = key === 'name' ? 'asc' : 'desc'
+  }
 }
 
-function scheduleRefresh() {
-  clearTimeout(debounce)
-  debounce = window.setTimeout(() => load(true), 1200)
+function sortMark(key: SortKey) {
+  if (sortKey.value !== key) return ''
+  return sortDir.value === 'asc' ? ' ↑' : ' ↓'
 }
 
-const powerOption = computed(() => {
-  const s = data.value?.series || []
-  const axis = timeAxis((data.value?.range.to || 0) - (data.value?.range.from || 0))
-  return {
-    ...baseOption(),
-    tooltip: { ...baseOption().tooltip, formatter: tooltipTimeFormatter([{ valueFormatter: fmtW }, { valueFormatter: fmtW }, { valueFormatter: fmtW }]) },
-    xAxis: axis,
-    yAxis: valueAxis('Watts', (v: number) => `${v}W`),
-    series: [
-      lineSeries('System', s.map((p) => [p.ts, p.system_power_w]), COLORS.teal, true),
-      lineSeries('CPU', s.map((p) => [p.ts, p.cpu_power_w]), COLORS.ice),
-      lineSeries('GPU', s.map((p) => [p.ts, p.gpu_power_w]), COLORS.security),
-    ],
-  }
+const onlineCount = computed(() => agents.value.filter((a) => a.online && !a.disabled).length)
+const totalLiveWatts = computed(() =>
+  agents.value
+    .filter((a) => a.online && !a.disabled)
+    .reduce((acc, a) => acc + (a.system_power_w || 0), 0),
+)
+
+const filtered = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  const list = agents.value.filter((a) => {
+    if (statusFilter.value === 'online' && !(a.online && !a.disabled)) return false
+    if (statusFilter.value === 'offline' && (a.online && !a.disabled)) return false
+    if (!q) return true
+    return (
+      a.name.toLowerCase().includes(q) ||
+      a.hostname.toLowerCase().includes(q) ||
+      a.os.toLowerCase().includes(q) ||
+      a.tags.join(' ').toLowerCase().includes(q)
+    )
+  })
+
+  const dir = sortDir.value === 'asc' ? 1 : -1
+  return [...list].sort((a, b) => {
+    if (sortKey.value === 'name') {
+      return a.name.localeCompare(b.name) * dir
+    }
+    if (sortKey.value === 'online') {
+      return ((a.online ? 1 : 0) - (b.online ? 1 : 0)) * dir
+    }
+    const av = (a as any)[sortKey.value] ?? -1
+    const bv = (b as any)[sortKey.value] ?? -1
+    return (Number(av) - Number(bv)) * dir
+  })
 })
 
-const resourceOption = computed(() => {
-  const s = data.value?.series || []
-  return {
-    ...baseOption(),
-    tooltip: { ...baseOption().tooltip, formatter: tooltipTimeFormatter([{ valueFormatter: fmtPct }, { valueFormatter: fmtPct }, { valueFormatter: fmtPct }]) },
-    xAxis: timeAxis((data.value?.range.to || 0) - (data.value?.range.from || 0)),
-    yAxis: valueAxis('%', (v: number) => `${v}%`),
-    series: [
-      lineSeries('CPU', s.map((p) => [p.ts, p.cpu_pct]), COLORS.teal, true),
-      lineSeries('Memory', s.map((p) => [p.ts, p.mem_pct]), COLORS.violet, true),
-      lineSeries('GPU', s.map((p) => [p.ts, p.gpu_pct]), COLORS.security),
-    ],
-  }
-})
-
-const thermalOption = computed(() => {
-  const s = data.value?.series || []
-  return {
-    ...baseOption(),
-    grid: { left: 38, right: 16, top: 34, bottom: 26 },
-    tooltip: { ...baseOption().tooltip, formatter: tooltipTimeFormatter([{ valueFormatter: fmtTemp }, { valueFormatter: fmtTemp }]) },
-    xAxis: timeAxis((data.value?.range.to || 0) - (data.value?.range.from || 0)),
-    yAxis: valueAxis('°C', (v: number) => `${v}°`),
-    series: [
-      lineSeries('CPU', s.map((p) => [p.ts, p.cpu_temp_c]), COLORS.warn, true),
-      lineSeries('GPU', s.map((p) => [p.ts, p.gpu_temp_c]), COLORS.crit, true),
-    ],
-  }
-})
-
-function nameOfAgent(id: string | null) {
-  return agents.value.find((a) => a.id === id)?.name || 'Unknown agent'
+function pctTone(v: number | null | undefined) {
+  if (v == null) return ''
+  if (v >= 85) return 'crit'
+  if (v >= 65) return 'warn'
+  return ''
 }
 
-onMounted(() => {
-  load()
+function batteryTone(health: number | null | undefined) {
+  if (health == null) return ''
+  if (health < 60) return 'crit'
+  if (health < 80) return 'warn'
+  return 'good'
+}
+
+function hasBattery(a: Agent) {
+  return a.battery_health_pct != null || a.battery_pct != null
+}
+
+function patchLiveMetric(event: any) {
+  const idx = agents.value.findIndex((a) => a.id === event.agent_id)
+  if (idx === -1) {
+    scheduleSync()
+    return
+  }
+  const cur = agents.value[idx]
+  const memUsed = typeof event.mem_used === 'number' ? event.mem_used : cur.mem_used
+  const memTotal = typeof event.mem_total === 'number' ? event.mem_total : cur.mem_total
+  const memPct = memUsed != null && memTotal && memTotal > 0 ? (memUsed / memTotal) * 100 : cur.mem_pct
+  agents.value[idx] = {
+    ...cur,
+    online: !cur.disabled,
+    last_seen: Date.now(),
+    cpu_pct: typeof event.cpu_pct === 'number' ? event.cpu_pct : cur.cpu_pct,
+    mem_used: memUsed,
+    mem_total: memTotal,
+    mem_pct: memPct,
+    gpu_pct: typeof event.gpu_pct === 'number' ? event.gpu_pct : cur.gpu_pct,
+    cpu_temp_c: typeof event.cpu_temp_c === 'number' ? event.cpu_temp_c : cur.cpu_temp_c,
+    gpu_temp_c: typeof event.gpu_temp_c === 'number' ? event.gpu_temp_c : cur.gpu_temp_c,
+    system_power_w: typeof event.system_power_w === 'number' ? event.system_power_w : cur.system_power_w,
+    cpu_power_w: typeof event.cpu_power_w === 'number' ? event.cpu_power_w : cur.cpu_power_w,
+    gpu_power_w: typeof event.gpu_power_w === 'number' ? event.gpu_power_w : cur.gpu_power_w,
+    battery_pct: typeof event.battery_pct === 'number' ? event.battery_pct : cur.battery_pct,
+    battery_health_pct: typeof event.battery_health_pct === 'number' ? event.battery_health_pct : cur.battery_health_pct,
+    battery_cycles: typeof event.battery_cycles === 'number' ? event.battery_cycles : cur.battery_cycles,
+    battery_state: typeof event.battery_state === 'string' ? event.battery_state : cur.battery_state,
+  }
+  updatedAt.value = Date.now()
+}
+
+function scheduleSync() {
+  clearTimeout(syncTimer)
+  syncTimer = window.setTimeout(() => load(true), 1200)
+}
+
+onMounted(async () => {
+  const legacyId = typeof route.query.agent_id === 'string' ? route.query.agent_id : ''
+  if (legacyId) {
+    router.replace(`/tools/hardware/${encodeURIComponent(legacyId)}`)
+    return
+  }
+  await load()
   liveOff = onLive((event) => {
-    if (['metrics', 'alert', 'log', 'agent_seen', 'agent_enrolled'].includes(event.type)) scheduleRefresh()
+    if (event.type === 'metrics' && event.agent_id) {
+      patchLiveMetric(event)
+    } else if (['agent_seen', 'agent_enrolled', 'agent_updated', 'agent_deleted'].includes(event.type)) {
+      scheduleSync()
+    }
   })
 })
 
 onBeforeUnmount(() => {
   liveOff?.()
-  clearTimeout(debounce)
+  clearTimeout(syncTimer)
 })
-
-function tempClass(value: number | null) {
-  if (value === null) return ''
-  return value >= 85 ? 'hot' : value >= 70 ? 'warm' : ''
-}
 </script>
 
 <template>
   <div>
     <div class="page-head">
       <div>
-        <h1 class="page-title">Fleet overview</h1>
+        <h1 class="page-title">Hardware &amp; Energy</h1>
         <p class="page-sub">
-          {{ selectedAgent ? `${selectedAgent.name} · ${selectedAgent.hostname}` : 'All enrolled machines' }}
-          <span v-if="updatedAt" class="faint"> · updated {{ relative(updatedAt) }}</span>
+          Live performance and power table across all computers. Click any computer to open detailed graphs.
         </p>
       </div>
       <div class="page-actions">
-        <div class="range-pills">
-          <button v-for="r in [{ h: 1, l: '1H' }, { h: 6, l: '6H' }, { h: 24, l: '24H' }, { h: 168, l: '7D' }, { h: 720, l: '30D' }]" :key="r.h" class="range-pill" :class="{ active: range === r.h }" @click="setRange(r.h)">{{ r.l }}</button>
-        </div>
-        <select v-model="agentFilter" class="select" style="min-width: 190px" @change="load(true)">
-          <option value="">All agents</option>
-          <option v-for="a in agents" :key="a.id" :value="a.id">{{ a.name }}{{ a.online ? '' : ' · offline' }}</option>
-        </select>
+        <span class="live-pill" :title="updatedAt ? `Last update ${relative(updatedAt)}` : 'Listening for live updates'">
+          <span class="live-pill-dot"></span>
+          Live · {{ onlineCount }}/{{ agents.length }} online
+        </span>
         <button class="btn btn-icon" :disabled="refreshing" title="Refresh" @click="load(true)">
           <Icon name="refresh" :size="16" :class="refreshing ? 'spinner' : ''" />
         </button>
+        <RouterLink to="/tools/reporting/energy" class="btn">
+          <Icon name="file" :size="15" /> Org Monthly Energy
+        </RouterLink>
       </div>
     </div>
 
-    <div v-if="error" class="card" style="padding: 18px; border-color: rgba(255,107,112,.35); margin-bottom: 16px">
+    <div v-if="error" class="card mb" style="padding: 16px; border-color: var(--crit)">
       <div class="inline" style="color: var(--crit)"><Icon name="alert" :size="16" /> {{ error }}</div>
     </div>
 
-    <div v-if="loading" class="loading-page"><span class="spinner" style="width: 26px; height: 26px"></span> Loading telemetry…</div>
-
-    <template v-else-if="data">
-      <div class="grid cols-6 mb">
-        <StatCard label="Agents online" :value="`${data.summary.agents_online} / ${data.summary.agents_total}`" icon="servers" tone="good" :hint="`${data.summary.samples.toLocaleString()} samples in range`" />
-        <StatCard label="CPU load" :value="fmtPct(data.summary.cpu_pct)" icon="cpu" :hint="`Memory ${fmtPct(data.summary.mem_pct)}`" />
-        <StatCard label="System power" :value="fmtW(data.summary.system_power_w)" icon="bolt" tone="warn" hint="Range average" />
-        <StatCard label="Energy" :value="fmtEnergy(data.summary.energy_kwh)" icon="power" :hint="`${money(data.summary.cost, data.summary.currency)} at ${data.summary.electricity_rate}/${data.summary.currency === 'USD' ? 'kWh' : 'kWh'}`" />
-        <StatCard label="Security events" :value="fmtNumber(data.summary.security_events)" icon="shield" tone="security" hint="Threats & critical logs" />
-        <StatCard label="Open alerts" :value="fmtNumber(data.summary.open_alerts)" icon="bell" :tone="data.summary.open_alerts > 0 ? 'crit' : 'default'" hint="Awaiting triage" />
-      </div>
-
-      <div class="grid cols-3 mb">
-        <div class="card span-2">
-          <div class="card-head">
-            <div>
-              <h3 class="card-title">Power draw</h3>
-              <p class="card-sub">CPU, GPU and estimated whole-system wattage</p>
-            </div>
-            <div class="card-actions">
-              <span class="badge badge-neutral">{{ data.summary.electricity_rate }} / kWh</span>
-            </div>
+    <div class="card flush">
+      <div class="card-head" style="padding-bottom: 14px">
+        <div class="toolbar" style="width: 100%">
+          <div class="search-box">
+            <Icon name="search" />
+            <input v-model="search" class="input" placeholder="Search hostname, computer name, OS, or tag…" />
           </div>
-          <div class="card-body"><PhoenixChart :option="powerOption" height="286px" /></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h3 class="card-title">Thermals</h3>
-              <p class="card-sub">Package and GPU temperatures</p>
-            </div>
+          <div class="range-pills">
+            <button class="range-pill" :class="{ active: statusFilter === 'all' }" @click="statusFilter = 'all'">All ({{ agents.length }})</button>
+            <button class="range-pill" :class="{ active: statusFilter === 'online' }" @click="statusFilter = 'online'">Online ({{ onlineCount }})</button>
+            <button class="range-pill" :class="{ active: statusFilter === 'offline' }" @click="statusFilter = 'offline'">Offline ({{ agents.length - onlineCount }})</button>
           </div>
-          <div class="card-body">
-            <PhoenixChart :option="thermalOption" height="246px" />
-            <div class="stat-line mt-sm">
-              <div class="mini-stat"><div class="k">CPU peak</div><div class="v">{{ fmtTemp(data.summary.cpu_temp_max) }}</div></div>
-              <div class="mini-stat"><div class="k">GPU peak</div><div class="v">{{ fmtTemp(data.summary.gpu_temp_max) }}</div></div>
-              <div class="mini-stat"><div class="k">Rate</div><div class="v">{{ data.summary.electricity_rate }}</div></div>
-            </div>
+          <div class="faint mono" style="font-size: 12px; margin-left: auto">
+            Live draw: <strong style="color: var(--text)">{{ fmtW(totalLiveWatts) }}</strong>
           </div>
         </div>
       </div>
 
-      <div class="grid cols-3 mb">
-        <div class="card span-2">
-          <div class="card-head">
-            <div>
-              <h3 class="card-title">Resource utilisation</h3>
-              <p class="card-sub">CPU, memory and GPU load</p>
-            </div>
-          </div>
-          <div class="card-body"><PhoenixChart :option="resourceOption" height="260px" /></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h3 class="card-title">Top consumers</h3>
-              <p class="card-sub">Current system wattage</p>
-            </div>
-            <RouterLink to="/agents" class="card-actions faint" style="font-size: 11px">All agents →</RouterLink>
-          </div>
-          <div class="card-body" style="padding-top: 10px">
-            <div v-if="!data.top_agents.length" class="empty">No agents enrolled</div>
-            <div v-for="a in data.top_agents" :key="a.id" class="between" style="padding: 10px 0; border-bottom: 1px solid rgba(185,228,232,.06)">
-              <RouterLink :to="`/agents/${a.id}`" class="agent-cell" style="min-width: 0">
-                <div class="agent-avatar">{{ initials(a.name) }}</div>
-                <div style="min-width: 0">
-                  <div class="cell-main truncate">{{ a.name }}</div>
-                  <div class="cell-sub"><span class="status-dot" :class="{ online: a.online }"></span> {{ a.online ? 'online' : 'offline' }} · {{ fmtPct(a.cpu_pct) }} CPU</div>
+      <div class="table-wrap">
+        <table class="data sheet-table">
+          <thead>
+            <tr>
+              <th class="sortable" @click="toggleSort('name')">Computer / Hostname{{ sortMark('name') }}</th>
+              <th class="sortable" @click="toggleSort('cpu_pct')">CPU{{ sortMark('cpu_pct') }}</th>
+              <th class="sortable" @click="toggleSort('mem_pct')">RAM{{ sortMark('mem_pct') }}</th>
+              <th class="sortable" @click="toggleSort('gpu_pct')">GPU{{ sortMark('gpu_pct') }}</th>
+              <th class="sortable num" @click="toggleSort('system_power_w')">Power{{ sortMark('system_power_w') }}</th>
+              <th class="sortable" @click="toggleSort('battery_health_pct')">Battery Lifespan{{ sortMark('battery_health_pct') }}</th>
+              <th class="sortable" @click="toggleSort('online')">Status{{ sortMark('online') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="loading">
+              <td colspan="7"><div class="empty"><span class="spinner"></span> Loading live computers…</div></td>
+            </tr>
+            <tr v-else-if="!agents.length">
+              <td colspan="7">
+                <div class="empty">
+                  <Icon name="servers" />
+                  <div style="font-size: 15px; color: var(--text); font-weight: 600">No computers enrolled yet</div>
+                  <p style="max-width: 420px; margin: 8px auto 16px">
+                    Enroll your organization’s endpoints to monitor live CPU, RAM, GPU, power draw and laptop battery lifespan here.
+                  </p>
+                  <RouterLink to="/endpoints" class="btn btn-primary">
+                    <Icon name="plus" :size="15" /> Deploy an endpoint
+                  </RouterLink>
                 </div>
-              </RouterLink>
-              <div class="right">
-                <div class="mono" style="font-weight: 700; color: var(--ice)">{{ fmtW(a.system_power_w) }}</div>
-                <div class="cell-sub">{{ fmtTemp(a.cpu_temp_c) }}</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="grid cols-3">
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h3 class="card-title">Live alerts</h3>
-              <p class="card-sub">Threshold and threat events</p>
-            </div>
-            <RouterLink to="/alerts" class="card-actions faint" style="font-size: 11px">View all →</RouterLink>
-          </div>
-          <div class="feed" style="max-height: 380px; overflow: auto">
-            <div v-if="!data.alerts.length" class="empty"><Icon name="shield" /> No alerts. All quiet.</div>
-            <RouterLink v-for="alert in data.alerts" :key="alert.id" to="/alerts" class="feed-item">
-              <div class="feed-icon" :class="alert.severity"><Icon :name="alert.severity === 'security' ? 'shield' : 'alert'" :size="14" /></div>
-              <div class="feed-main">
-                <div class="feed-title">{{ alert.title }}</div>
-                <div class="feed-desc">{{ alert.message }}</div>
-                <div class="feed-meta">
-                  <SeverityBadge :severity="alert.severity" />
-                  <span>{{ alert.agent_name || 'System' }}</span>
-                  <span>·</span>
-                  <span>{{ relative(alert.created_at) }}</span>
+              </td>
+            </tr>
+            <tr v-else-if="!filtered.length">
+              <td colspan="7"><div class="empty">No computers match your filter.</div></td>
+            </tr>
+            <tr
+              v-for="a in filtered"
+              :key="a.id"
+              class="pointer"
+              @click="router.push(`/tools/hardware/${a.id}`)"
+            >
+              <td>
+                <div class="agent-cell">
+                  <div class="agent-avatar">{{ initials(a.name) }}</div>
+                  <div style="min-width: 0">
+                    <div class="cell-main truncate">{{ a.name }}</div>
+                    <div class="cell-sub">{{ a.hostname }} · <span style="text-transform: capitalize">{{ a.os }}</span></div>
+                  </div>
                 </div>
-              </div>
-            </RouterLink>
-          </div>
-        </div>
+              </td>
 
-        <div class="card span-2">
-          <div class="card-head">
-            <div>
-              <h3 class="card-title">Security &amp; error feed</h3>
-              <p class="card-sub">Most recent suspicious or critical log events</p>
-            </div>
-            <RouterLink to="/logs" class="card-actions faint" style="font-size: 11px">Open log explorer →</RouterLink>
-          </div>
-          <div class="feed" style="max-height: 380px; overflow: auto">
-            <div v-if="!data.threats.length" class="empty"><Icon name="terminal" /> No suspicious events recorded.</div>
-            <div v-for="t in data.threats" :key="t.id" class="feed-item">
-              <div class="feed-icon" :class="t.severity"><Icon name="terminal" :size="14" /></div>
-              <div class="feed-main">
-                <div class="feed-title" style="font-family: var(--mono); font-size: 11.8px">{{ t.message }}</div>
-                <div class="feed-meta">
-                  <SeverityBadge :severity="t.severity" />
-                  <span>{{ t.agent_name || 'Unknown' }}</span>
-                  <span>· {{ t.category }} / {{ t.source }}</span>
-                  <span>· {{ fmtTime(t.ts) }}</span>
+              <!-- CPU -->
+              <td>
+                <div class="meter-cell">
+                  <div class="meter-top">
+                    <span class="mono" style="font-weight: 700">{{ fmtPct(a.cpu_pct, 1) }}</span>
+                    <span v-if="a.cpu_temp_c != null" class="faint mono" style="font-size: 11px">{{ fmtTemp(a.cpu_temp_c) }}</span>
+                  </div>
+                  <div class="meter-bar" :class="pctTone(a.cpu_pct)">
+                    <i :style="{ width: Math.min(100, Math.max(0, a.cpu_pct || 0)) + '%' }"></i>
+                  </div>
                 </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
+              </td>
 
-      <div v-if="!data.summary.agents_total" class="card mt">
-        <div class="empty">
-          <Icon name="servers" />
-          <div style="font-size: 15px; color: var(--ice); font-weight: 600">No agents enrolled yet</div>
-          <p style="max-width: 420px; margin: 8px auto 16px">Install the Phoenix agent on a PC or server to start streaming power, hardware and security telemetry.</p>
-          <RouterLink to="/agents" class="btn btn-primary"><Icon name="plus" :size="15" /> Deploy an agent</RouterLink>
-        </div>
+              <!-- RAM -->
+              <td>
+                <div class="meter-cell">
+                  <div class="meter-top">
+                    <span class="mono" style="font-weight: 700">{{ fmtPct(a.mem_pct, 1) }}</span>
+                    <span v-if="a.mem_total" class="faint mono" style="font-size: 11px">{{ fmtBytes(a.mem_used, 1) }} / {{ fmtBytes(a.mem_total, 0) }}</span>
+                  </div>
+                  <div class="meter-bar" :class="pctTone(a.mem_pct)">
+                    <i :style="{ width: Math.min(100, Math.max(0, a.mem_pct || 0)) + '%' }"></i>
+                  </div>
+                </div>
+              </td>
+
+              <!-- GPU -->
+              <td>
+                <div v-if="a.gpu_pct != null" class="meter-cell">
+                  <div class="meter-top">
+                    <span class="mono" style="font-weight: 700">{{ fmtPct(a.gpu_pct, 1) }}</span>
+                    <span v-if="a.gpu_temp_c != null" class="faint mono" style="font-size: 11px">{{ fmtTemp(a.gpu_temp_c) }}</span>
+                  </div>
+                  <div class="meter-bar" :class="pctTone(a.gpu_pct)">
+                    <i :style="{ width: Math.min(100, Math.max(0, a.gpu_pct || 0)) + '%' }"></i>
+                  </div>
+                </div>
+                <span v-else class="faint">—</span>
+              </td>
+
+              <!-- Power -->
+              <td class="num">
+                <div class="mono" style="font-weight: 700; color: var(--primary-ink)">{{ fmtW(a.system_power_w) }}</div>
+                <div v-if="a.cpu_power_w != null || a.gpu_power_w != null" class="cell-sub mono">
+                  CPU {{ fmtW(a.cpu_power_w) }} · GPU {{ fmtW(a.gpu_power_w) }}
+                </div>
+              </td>
+
+              <!-- Battery Lifespan -->
+              <td>
+                <div v-if="hasBattery(a)" class="meter-cell">
+                  <div class="meter-top">
+                    <span class="mono" style="font-weight: 700">
+                      {{ a.battery_health_pct != null ? `${a.battery_health_pct.toFixed(0)}% health` : `${a.battery_pct?.toFixed(0)}% charge` }}
+                    </span>
+                    <span class="faint mono" style="font-size: 11px">
+                      <template v-if="a.battery_pct != null && a.battery_health_pct != null">{{ a.battery_pct.toFixed(0) }}%</template>
+                      <template v-if="a.battery_cycles != null"> · {{ a.battery_cycles }} cyc</template>
+                    </span>
+                  </div>
+                  <div class="meter-bar" :class="batteryTone(a.battery_health_pct ?? a.battery_pct)">
+                    <i :style="{ width: Math.min(100, Math.max(0, a.battery_health_pct ?? a.battery_pct ?? 0)) + '%' }"></i>
+                  </div>
+                </div>
+                <span v-else class="faint" style="font-size: 12px">Desktop / AC</span>
+              </td>
+
+              <!-- Status -->
+              <td>
+                <span class="badge" :class="a.disabled ? 'badge-neutral' : a.online ? 'badge-good' : 'badge-warning'">
+                  <span class="status-dot" :class="{ online: a.online && !a.disabled }"></span>
+                  {{ a.disabled ? 'disabled' : a.online ? 'online' : 'offline' }}
+                </span>
+                <div class="cell-sub">{{ relative(a.last_seen) }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-    </template>
+    </div>
   </div>
 </template>

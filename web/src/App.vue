@@ -28,7 +28,7 @@ onMounted(async () => {
   if (session.token) startLive()
 })
 
-window.addEventListener('phoenix:unauthorized', () => {
+window.addEventListener('openendpoint:unauthorized', () => {
   stopLive()
   router.push('/login')
 })

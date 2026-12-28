@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use phoenix_common::{EnrollRequest, EnrollResponse, IngestRequest, IngestResponse};
+use openendpoint_common::{
+    EmergencyAckRequest, EnrollRequest, EnrollResponse, IngestRequest, IngestResponse,
+    LatestVersionResponse, TaskResultRequest, UpdateInfo,
+};
 use reqwest::Client;
 use std::time::Duration;
 
@@ -13,10 +16,11 @@ pub struct ApiClient {
 impl ApiClient {
     pub fn new(server_url: &str, agent_key: &str, insecure_tls: bool) -> Result<Self> {
         let http = Client::builder()
-            .user_agent(concat!("PhoenixAgent/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("OpenEndpointAgent/", env!("CARGO_PKG_VERSION")))
             .danger_accept_invalid_certs(insecure_tls)
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(40))
+            .timeout(Duration::from_secs(45))
+            .pool_max_idle_per_host(2)
             .build()
             .context("building HTTP client")?;
         Ok(Self {
@@ -42,7 +46,7 @@ impl ApiClient {
             .json(payload)
             .send()
             .await
-            .context("connecting to Phoenix server")?;
+            .context("connecting to OpenEndpoint server")?;
         let status = res.status();
         if !status.is_success() {
             let body = res.text().await.unwrap_or_default();
@@ -53,6 +57,58 @@ impl ApiClient {
             .context("decoding ingest response")
     }
 
+    pub async fn check_latest(&self) -> Result<Option<UpdateInfo>> {
+        let res = self
+            .http
+            .get(self.url("/api/agent/latest"))
+            .header("x-agent-key", &self.agent_key)
+            .send()
+            .await
+            .context("checking for agent updates")?;
+        let status = res.status();
+        if !status.is_success() {
+            let body = res.text().await.unwrap_or_default();
+            anyhow::bail!("server returned {status}: {}", truncate(&body, 200));
+        }
+        let parsed = res
+            .json::<LatestVersionResponse>()
+            .await
+            .context("decoding update check response")?;
+        Ok(parsed.current_latest)
+    }
+
+    pub async fn report_task_result(&self, req: &TaskResultRequest) -> Result<()> {
+        let res = self
+            .http
+            .post(self.url("/api/agent/task-result"))
+            .header("x-agent-key", &self.agent_key)
+            .json(req)
+            .send()
+            .await
+            .context("reporting task result")?;
+        if !res.status().is_success() {
+            anyhow::bail!("task-result failed with {}", res.status());
+        }
+        Ok(())
+    }
+
+    pub async fn ack_emergency(&self, broadcast_id: &str) -> Result<()> {
+        let res = self
+            .http
+            .post(self.url("/api/agent/emergency-ack"))
+            .header("x-agent-key", &self.agent_key)
+            .json(&EmergencyAckRequest {
+                broadcast_id: broadcast_id.to_string(),
+            })
+            .send()
+            .await
+            .context("acknowledging emergency broadcast")?;
+        if !res.status().is_success() {
+            anyhow::bail!("emergency-ack failed with {}", res.status());
+        }
+        Ok(())
+    }
+
     pub async fn download(&self, path: &str) -> Result<Vec<u8>> {
         let res = self
             .http
@@ -60,7 +116,7 @@ impl ApiClient {
             .header("x-agent-key", &self.agent_key)
             .send()
             .await
-            .context("downloading agent update")?;
+            .context("downloading artifact")?;
         let status = res.status();
         if !status.is_success() {
             anyhow::bail!("download failed with {status}");
@@ -77,7 +133,7 @@ pub async fn enroll(
     insecure_tls: bool,
 ) -> Result<EnrollResponse> {
     let http = Client::builder()
-        .user_agent(concat!("PhoenixAgent/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("OpenEndpointAgent/", env!("CARGO_PKG_VERSION")))
         .danger_accept_invalid_certs(insecure_tls)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))

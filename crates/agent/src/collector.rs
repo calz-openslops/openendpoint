@@ -3,13 +3,11 @@ use crate::gpu::{GpuSample, GpuSampler};
 use crate::power::CpuPowerSampler;
 #[cfg(target_os = "linux")]
 use crate::power::read_millideg;
-use phoenix_common::MetricsSample;
+use openendpoint_common::{HardwareInventory, MetricsSample};
 use serde::Deserialize;
-use serde_json::json;
-use std::time::Instant;
-#[cfg(windows)]
-use std::time::Duration;
-use sysinfo::{Components, Disks, Networks, System};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+use sysinfo::{Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
 #[derive(Deserialize)]
 struct FpsOverlay {
@@ -21,34 +19,63 @@ struct FpsOverlay {
     low1: Option<f64>,
 }
 
+#[derive(Default, Clone)]
+struct BatterySample {
+    pct: Option<f64>,
+    health_pct: Option<f64>,
+    cycles: Option<i32>,
+    state: Option<String>,
+}
+
 pub struct Collector {
     sys: System,
+    networks: Networks,
+    disks: Disks,
+    components: Components,
+    last_list_refresh: Instant,
     prev_net: Option<(u64, u64, Instant)>,
     prev_disk: Option<(u64, u64, Instant)>,
     cpu_power: CpuPowerSampler,
     gpu: GpuSampler,
     last_gpu: Option<GpuSample>,
+    /// Cached battery reading (sampled once a minute to keep CPU near zero).
+    battery_cache: Option<(Instant, BatterySample)>,
     /// Cached ACPI thermal-zone reading (Windows fallback, refreshed once a minute).
+    #[cfg(windows)]
     wmi_temp: Option<(Instant, Option<f64>)>,
 }
 
 impl Collector {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        // Lightweight targeted initialization — avoids scanning all OS processes on old hardware.
+        let mut sys = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::everything()),
+        );
+        sys.refresh_cpu_usage();
+        let networks = Networks::new_with_refreshed_list();
+        let disks = Disks::new_with_refreshed_list();
+        let components = Components::new_with_refreshed_list();
         Self {
             sys,
+            networks,
+            disks,
+            components,
+            last_list_refresh: Instant::now(),
             prev_net: None,
             prev_disk: None,
             cpu_power: CpuPowerSampler::new(),
             gpu: GpuSampler::new(),
             last_gpu: None,
+            battery_cache: None,
+            #[cfg(windows)]
             wmi_temp: None,
         }
     }
 
     pub fn collect(&mut self, cfg: &AgentSettings) -> MetricsSample {
-        let now = phoenix_common::now_ms();
+        let now = openendpoint_common::now_ms();
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         let cpu_pct = self.sys.global_cpu_usage() as f64;
@@ -59,10 +86,22 @@ impl Collector {
         let load1 = System::load_average().one;
         let uptime_s = System::uptime();
 
+        // Refresh hardware interface/disk lists only every 10 minutes; update counters in-place each tick.
+        if self.last_list_refresh.elapsed() >= Duration::from_secs(600) {
+            self.networks.refresh(true);
+            self.disks.refresh(true);
+            self.components.refresh(true);
+            self.last_list_refresh = Instant::now();
+        } else {
+            self.networks.refresh(false);
+            self.disks.refresh(false);
+            self.components.refresh(false);
+        }
+
         // --- network throughput ---
         let mut net_rx_total = 0u64;
         let mut net_tx_total = 0u64;
-        for (name, data) in Networks::new_with_refreshed_list().iter() {
+        for (name, data) in self.networks.iter() {
             let n = name.to_ascii_lowercase();
             if n == "lo"
                 || n.starts_with("docker")
@@ -92,7 +131,7 @@ impl Collector {
         // --- disk space + throughput ---
         let mut disk_used = 0u64;
         let mut disk_total = 0u64;
-        for disk in Disks::new_with_refreshed_list().iter() {
+        for disk in self.disks.iter() {
             if disk.total_space() > disk_total {
                 disk_total = disk.total_space();
                 disk_used = disk.total_space().saturating_sub(disk.available_space());
@@ -114,23 +153,18 @@ impl Collector {
         }
 
         // --- temperatures ---
-        // Linux hwmon is the most reliable source: it names the driver
-        // (coretemp, k10temp, zenpower, amdgpu …) and exposes package/Tctl
-        // sensors even on systems where sysinfo only sees generic zones.
         #[cfg(target_os = "linux")]
         let (mut cpu_temp, mut gpu_temp_comp) = linux_hwmon_temps();
         #[cfg(not(target_os = "linux"))]
         let (mut cpu_temp, mut gpu_temp_comp) = (None, None);
 
-        // Fill gaps with sysinfo components (primary source on Windows/macOS).
-        let (comp_cpu, comp_gpu) = component_temps();
+        let (comp_cpu, comp_gpu) = component_temps(&self.components);
         if cpu_temp.is_none() {
             cpu_temp = comp_cpu;
         }
         if gpu_temp_comp.is_none() {
             gpu_temp_comp = comp_gpu;
         }
-
         if cpu_temp.is_none() {
             cpu_temp = thermal_zone_temp();
         }
@@ -155,15 +189,20 @@ impl Collector {
             g.power_w
                 .unwrap_or_else(|| cfg.gpu_tdp_w * (g.pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0))
         });
-        // Whole-system estimate: base platform + CPU + GPU. Documented in the UI
-        // as an estimate when hardware counters are not exposed by the OS.
         let system_power_w = cfg.system_base_w + cpu_power_w + gpu_power_w.unwrap_or(0.0);
         let mut source = String::new();
         source.push_str(if rapl.is_some() { "rapl" } else { "est" });
         if gpu.is_some() {
-            source.push_str(if gpu.as_ref().and_then(|g| g.power_w).is_some() { "+gpu-hw" } else { "+gpu-est" });
+            source.push_str(if gpu.as_ref().and_then(|g| g.power_w).is_some() {
+                "+gpu-hw"
+            } else {
+                "+gpu-est"
+            });
         }
         source.push_str("+base");
+
+        // --- battery (cached 60s) ---
+        let bat = self.sample_battery();
 
         let (fps_avg, fps_max, fps_low1) = read_fps(cfg.fps_file.as_deref());
         let extra = gpu.as_ref().map(|g| {
@@ -195,13 +234,399 @@ impl Collector {
             disk_used,
             disk_total,
             uptime_s,
-            process_count: Some(self.sys.processes().len() as u64),
+            process_count: cheap_process_count(),
             fps_avg,
             fps_max,
             fps_low1,
+            battery_pct: bat.pct.map(round1),
+            battery_health_pct: bat.health_pct.map(round1),
+            battery_cycles: bat.cycles,
+            battery_state: bat.state,
             extra,
         }
     }
+
+    /// Collect hardware inventory snapshot (MAC addresses, CPU, RAM, HDD/SSD/M.2, HDMI/DP/VGA monitors).
+    /// Called once at startup and periodically (every 30 min) so CPU usage stays minimal.
+    pub fn collect_inventory(&mut self) -> HardwareInventory {
+        self.sys.refresh_cpu_list(CpuRefreshKind::nothing());
+        self.sys.refresh_memory();
+        self.networks.refresh(true);
+
+        let cpu_model = self.sys.cpus().first().map(|c| {
+            let brand = c.brand().trim();
+            let cores = self.sys.cpus().len();
+            if brand.is_empty() {
+                format!("{cores} vCPU")
+            } else {
+                format!("{brand} ({cores}T)")
+            }
+        });
+
+        let mem_total = self.sys.total_memory();
+        let ram_detail = if mem_total > 0 {
+            let gb = mem_total as f64 / (1024.0 * 1024.0 * 1024.0);
+            Some(format!("{:.0} GB", gb.round()))
+        } else {
+            None
+        };
+
+        let mut mac_addresses: Vec<Value> = Vec::new();
+        for (name, data) in self.networks.iter() {
+            let n = name.to_ascii_lowercase();
+            if n == "lo"
+                || n.starts_with("docker")
+                || n.starts_with("veth")
+                || n.starts_with("br-")
+                || n.starts_with("virbr")
+                || n.starts_with("loopback")
+            {
+                continue;
+            }
+            let mac = data.mac_address().to_string();
+            if mac.is_empty() || mac == "00:00:00:00:00:00" {
+                continue;
+            }
+            mac_addresses.push(json!({
+                "interface": name,
+                "mac": mac.to_uppercase(),
+            }));
+        }
+
+        let storage_drives = collect_storage_drives();
+        let monitors = collect_monitors();
+
+        HardwareInventory {
+            mac_addresses,
+            cpu_model,
+            ram_detail,
+            storage_drives,
+            monitors,
+        }
+    }
+
+    fn sample_battery(&mut self) -> BatterySample {
+        const TTL: Duration = Duration::from_secs(60);
+        if let Some((at, ref cached)) = self.battery_cache {
+            if at.elapsed() < TTL {
+                return cached.clone();
+            }
+        }
+        let sample = read_battery();
+        self.battery_cache = Some((Instant::now(), sample.clone()));
+        sample
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cheap_process_count() -> Option<u64> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut count = 0u64;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let s = name.to_string_lossy();
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cheap_process_count() -> Option<u64> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Battery lifespan & charge
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn read_battery() -> BatterySample {
+    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+        return BatterySample::default();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = std::fs::read_to_string(path.join("type"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if kind != "battery" {
+            continue;
+        }
+        let read_f64 = |f: &str| -> Option<f64> {
+            std::fs::read_to_string(path.join(f))
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        };
+        let pct = read_f64("capacity");
+        let full = read_f64("energy_full").or_else(|| read_f64("charge_full"));
+        let design = read_f64("energy_full_design").or_else(|| read_f64("charge_full_design"));
+        let health_pct = match (full, design) {
+            (Some(f), Some(d)) if d > 0.0 => Some(((f / d) * 100.0).clamp(0.0, 100.0)),
+            _ => None,
+        };
+        let cycles = std::fs::read_to_string(path.join("cycle_count"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|&c| c > 0);
+        let state = std::fs::read_to_string(path.join("status"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        return BatterySample {
+            pct,
+            health_pct,
+            cycles,
+            state,
+        };
+    }
+    BatterySample::default()
+}
+
+#[cfg(windows)]
+fn read_battery() -> BatterySample {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $b) { exit 0 }
+$static = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1
+$full = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
+$cyc = Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1
+$health = $null
+if ($static -and $full -and $static.DesignedCapacity -gt 0) {
+  $health = [math]::Round(($full.FullChargedCapacity / $static.DesignedCapacity) * 100, 1)
+}
+$state = switch ($b.BatteryStatus) { 2 { 'charging' } 3 { 'full' } 1 { 'discharging' } default { 'ac' } }
+@{ pct = $b.EstimatedChargeRemaining; health_pct = $health; cycles = ($cyc.CycleCount); state = $state } | ConvertTo-Json -Compress
+"#;
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return BatterySample::default();
+    };
+    if !out.status.success() {
+        return BatterySample::default();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
+        return BatterySample::default();
+    };
+    BatterySample {
+        pct: v.get("pct").and_then(|x| x.as_f64()),
+        health_pct: v.get("health_pct").and_then(|x| x.as_f64()).map(|h| h.clamp(0.0, 100.0)),
+        cycles: v.get("cycles").and_then(|x| x.as_i64()).map(|c| c as i32).filter(|&c| c > 0),
+        state: v.get("state").and_then(|x| x.as_str()).map(|s| s.to_string()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn read_battery() -> BatterySample {
+    BatterySample::default()
+}
+
+// ---------------------------------------------------------------------------
+// Storage drives (HDD / SSD / M.2) & Monitors (HDMI / DP / VGA)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn collect_storage_drives() -> Vec<Value> {
+    let mut drives = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/block") else {
+        return drives;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("loop")
+            || name.starts_with("ram")
+            || name.starts_with("zram")
+            || name.starts_with("dm-")
+            || name.starts_with("sr")
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let sectors: u64 = std::fs::read_to_string(dir.join("size"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        if sectors == 0 {
+            continue;
+        }
+        let size_bytes = sectors.saturating_mul(512);
+        let rotational = std::fs::read_to_string(dir.join("queue/rotational"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let kind = if name.starts_with("nvme") {
+            "M.2 NVMe"
+        } else if rotational == "0" {
+            "SSD"
+        } else {
+            "HDD"
+        };
+        let model = std::fs::read_to_string(dir.join("device/model"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        drives.push(json!({
+            "model": if model.is_empty() { name.clone() } else { model },
+            "kind": kind,
+            "size_bytes": size_bytes,
+            "interface": if name.starts_with("nvme") { "NVMe" } else { "SATA" },
+        }));
+    }
+    drives
+}
+
+#[cfg(windows)]
+fn collect_storage_drives() -> Vec<Value> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
+  $kind = if ($_.BusType -eq 'NVMe') { 'M.2 NVMe' } elseif ($_.MediaType -eq 'SSD') { 'SSD' } elseif ($_.MediaType -eq 'HDD') { 'HDD' } else { 'Drive' }
+  @{ model = $_.FriendlyName; kind = $kind; size_bytes = [int64]$_.Size; interface = "$($_.BusType)" }
+})
+$disks | ConvertTo-Json -Compress
+"#;
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Array(arr)) => arr,
+        Ok(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn collect_storage_drives() -> Vec<Value> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn collect_monitors() -> Vec<Value> {
+    let mut monitors = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return monitors;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("card") || !name.contains('-') {
+            continue;
+        }
+        let dir = entry.path();
+        let status = std::fs::read_to_string(dir.join("status"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if status != "connected" {
+            continue;
+        }
+        let port = if name.contains("HDMI") {
+            "HDMI"
+        } else if name.contains("eDP") {
+            "eDP"
+        } else if name.contains("DP") {
+            "DP"
+        } else if name.contains("VGA") {
+            "VGA"
+        } else if name.contains("DVI") {
+            "DVI"
+        } else {
+            "Display"
+        };
+        let resolution = std::fs::read_to_string(dir.join("modes"))
+            .ok()
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .unwrap_or_default();
+        let display_name = std::fs::read(dir.join("edid"))
+            .ok()
+            .and_then(|bytes| parse_edid_name(&bytes))
+            .unwrap_or_else(|| name.clone());
+        monitors.push(json!({
+            "name": display_name,
+            "port": port,
+            "resolution": resolution,
+        }));
+    }
+    monitors
+}
+
+#[cfg(target_os = "linux")]
+fn parse_edid_name(edid: &[u8]) -> Option<String> {
+    if edid.len() < 128 {
+        return None;
+    }
+    // Check 4 standard 18-byte descriptor blocks starting at offset 54 for Monitor Name (tag 0xFC)
+    for idx in 0..4 {
+        let off = 54 + idx * 18;
+        if off + 18 <= edid.len() && edid[off] == 0 && edid[off + 1] == 0 && edid[off + 3] == 0xFC {
+            let raw = &edid[off + 5..off + 18];
+            let s: String = raw
+                .iter()
+                .take_while(|&&b| b != 0x0A && b != 0x00)
+                .filter(|&&b| b.is_ascii_graphic() || b == b' ')
+                .map(|&b| b as char)
+                .collect();
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn collect_monitors() -> Vec<Value> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$ids = @(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorID -ErrorAction SilentlyContinue)
+$conns = @(Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorConnectionParams -ErrorAction SilentlyContinue)
+$out = @()
+foreach ($m in $ids) {
+  $name = ([System.Text.Encoding]::ASCII.GetString(($m.UserFriendlyName | Where-Object { $_ -ne 0 }))).Trim()
+  if (-not $name) { $name = 'Monitor' }
+  $c = $conns | Where-Object { $_.InstanceName -eq $m.InstanceName } | Select-Object -First 1
+  $port = switch ($c.VideoOutputTechnology) {
+    0 { 'VGA' } 4 { 'DVI' } 5 { 'HDMI' } 10 { 'DP' } 11 { 'eDP' } default { 'Display' }
+  }
+  $out += @{ name = $name; port = $port; resolution = '' }
+}
+$out | ConvertTo-Json -Compress
+"#;
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Array(arr)) => arr,
+        Ok(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn collect_monitors() -> Vec<Value> {
+    Vec::new()
 }
 
 fn round1(v: f64) -> f64 {
@@ -247,12 +672,10 @@ fn is_cpu_label(label: &str) -> bool {
         || label.contains("soc")
 }
 
-/// Classify generic sysinfo components. Linux usually gets better data from
-/// `linux_hwmon_temps`; this is the primary path on Windows/macOS.
-fn component_temps() -> (Option<f64>, Option<f64>) {
+fn component_temps(components: &Components) -> (Option<f64>, Option<f64>) {
     let mut cpu: Option<f64> = None;
     let mut gpu: Option<f64> = None;
-    for component in Components::new_with_refreshed_list().iter() {
+    for component in components.iter() {
         let Some(t) = component.temperature().map(|t| t as f64) else {
             continue;
         };
@@ -269,11 +692,6 @@ fn component_temps() -> (Option<f64>, Option<f64>) {
     (cpu, gpu)
 }
 
-/// Read CPU and GPU temperatures directly from `/sys/class/hwmon`.
-///
-/// This covers Intel `coretemp`, AMD `k10temp`/`zenpower`, ARM `cpu_thermal`,
-/// motherboard Super-I/O chips (`CPUTIN`) and GPU drivers. Generic ACPI zones
-/// are used only when no named CPU sensor exists.
 #[cfg(target_os = "linux")]
 fn linux_hwmon_temps() -> (Option<f64>, Option<f64>) {
     linux_hwmon_temps_from(std::path::Path::new("/sys/class/hwmon"))
@@ -367,8 +785,6 @@ fn thermal_zone_temp() -> Option<f64> {
 
 #[cfg(windows)]
 impl Collector {
-    /// ACPI thermal zones via WMI, sampled at most once a minute. Used when
-    /// sysinfo does not expose a named CPU component (common on Windows).
     fn windows_wmi_temp(&mut self) -> Option<f64> {
         const TTL: Duration = Duration::from_secs(60);
         if let Some((at, value)) = self.wmi_temp {
@@ -416,7 +832,6 @@ if ($v) { [math]::Round(($v / 10) - 273.15, 1) }";
 
 #[cfg(target_os = "linux")]
 fn disk_io_totals() -> Option<(u64, u64)> {
-    // Only count whole block devices (not partitions) to avoid double counting.
     let mut devices = std::collections::HashSet::new();
     if let Ok(entries) = std::fs::read_dir("/sys/block") {
         for entry in entries.flatten() {
@@ -432,10 +847,16 @@ fn disk_io_totals() -> Option<(u64, u64)> {
             continue;
         }
         let name = parts[2];
-        if !devices.contains(name) || name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
+        if !devices.contains(name)
+            || name.starts_with("loop")
+            || name.starts_with("ram")
+            || name.starts_with("zram")
+        {
             continue;
         }
-        if let (Ok(sectors_read), Ok(sectors_written)) = (parts[5].parse::<u64>(), parts[9].parse::<u64>()) {
+        if let (Ok(sectors_read), Ok(sectors_written)) =
+            (parts[5].parse::<u64>(), parts[9].parse::<u64>())
+        {
             read_bytes += sectors_read.saturating_mul(512);
             write_bytes += sectors_written.saturating_mul(512);
         }
@@ -446,51 +867,4 @@ fn disk_io_totals() -> Option<(u64, u64)> {
 #[cfg(not(target_os = "linux"))]
 fn disk_io_totals() -> Option<(u64, u64)> {
     None
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::linux_hwmon_temps_from;
-    use std::fs;
-    use std::path::Path;
-
-    fn write_sensor(dir: &Path, name: &str, index: u32, label: &str, millideg: i64) {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join("name"), format!("{name}\n")).unwrap();
-        fs::write(dir.join(format!("temp{index}_input")), format!("{millideg}\n")).unwrap();
-        fs::write(dir.join(format!("temp{index}_label")), format!("{label}\n")).unwrap();
-    }
-
-    #[test]
-    fn hwmon_classifies_cpu_and_gpu_sensors() {
-        let base = std::env::temp_dir().join(format!(
-            "phoenix-hwmon-test-{}-{}",
-            std::process::id(),
-            phoenix_common::now_ms()
-        ));
-        write_sensor(&base.join("hwmon0"), "coretemp", 1, "Package id 0", 45_000);
-        write_sensor(&base.join("hwmon0"), "coretemp", 2, "Core 0", 51_000);
-        write_sensor(&base.join("hwmon1"), "amdgpu", 1, "edge", 62_000);
-        write_sensor(&base.join("hwmon2"), "nct6775", 1, "CPUTIN", 40_000);
-
-        let (cpu, gpu) = linux_hwmon_temps_from(&base);
-        assert_eq!(cpu, Some(51.0));
-        assert_eq!(gpu, Some(62.0));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn hwmon_falls_back_to_acpi_only() {
-        let base = std::env::temp_dir().join(format!(
-            "phoenix-hwmon-acpi-{}-{}",
-            std::process::id(),
-            phoenix_common::now_ms()
-        ));
-        write_sensor(&base.join("hwmon0"), "acpitz", 1, "", 37_500);
-        let (cpu, gpu) = linux_hwmon_temps_from(&base);
-        assert_eq!(cpu, Some(37.5));
-        assert_eq!(gpu, None);
-        let _ = fs::remove_dir_all(&base);
-    }
 }

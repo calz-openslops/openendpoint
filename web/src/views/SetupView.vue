@@ -6,6 +6,7 @@ import Icon from '../components/Icon.vue'
 import { api, ApiError } from '../api'
 import { setSession } from '../session'
 import { startLive } from '../live'
+import { theme, toggleTheme } from '../theme'
 
 const router = useRouter()
 const username = ref('admin')
@@ -19,7 +20,7 @@ onMounted(async () => {
     const health = await api<{ setup_required: boolean }>('/health')
     if (!health.setup_required) router.replace('/login')
   } catch {
-    error.value = 'Cannot reach the Phoenix server.'
+    error.value = 'Cannot reach the OpenEndpoint server.'
   }
 })
 
@@ -61,8 +62,8 @@ async function submit() {
         <div class="auth-logo">
           <Logo />
           <div>
-            <div class="brand-name">PHOENIX</div>
-            <div class="brand-sub">First-run setup</div>
+            <div class="brand-name">openendpoint</div>
+            <div class="brand-sub">endpoint cybersecurity</div>
           </div>
         </div>
         <h1 class="auth-hero-title">
@@ -70,14 +71,14 @@ async function submit() {
           <em>control plane.</em>
         </h1>
         <p class="auth-hero-text">
-          Create the administrator account. Next you will enroll agents, set your electricity rate,
-          and connect Telegram for instant security alerts.
+          Create the administrator account. Next you will enroll endpoints, configure Tool 1 (Hardware Monitoring)
+          and Tool 2 (Computer Logs), and connect Telegram for instant alerts.
         </p>
         <div class="auth-features">
-          <div class="auth-feature"><Icon name="database" /> SQLite storage, zero setup</div>
+          <div class="auth-feature"><Icon name="database" /> PostgreSQL + Redis scale</div>
           <div class="auth-feature"><Icon name="lock" /> Argon2 password hashing</div>
           <div class="auth-feature"><Icon name="monitor" /> Linux + Windows agents</div>
-          <div class="auth-feature"><Icon name="refresh" /> Self-updating fleet</div>
+          <div class="auth-feature"><Icon name="layers" /> Modular multi-tool hub</div>
         </div>
       </div>
       <div class="faint" style="position: relative; z-index: 2; font-size: 11px; letter-spacing: 0.12em">
@@ -86,16 +87,21 @@ async function submit() {
     </section>
 
     <section class="auth-form-side">
+      <div class="auth-theme-corner">
+        <button class="btn btn-icon theme-toggle" :title="theme.mode === 'light' ? 'Switch to dark mode' : 'Switch to light mode'" @click="toggleTheme">
+          <Icon :name="theme.mode === 'light' ? 'moon' : 'sun'" :size="16" />
+        </button>
+      </div>
       <div class="auth-card">
         <div class="auth-logo">
           <Logo />
           <div>
-            <div class="brand-name">PHOENIX</div>
-            <div class="brand-sub">Initialize instance</div>
+            <div class="brand-name">openendpoint</div>
+            <div class="brand-sub">endpoint cybersecurity</div>
           </div>
         </div>
         <h2 class="auth-title">Create administrator</h2>
-        <p class="auth-sub">This account owns the Phoenix instance.</p>
+        <p class="auth-sub">This account owns the OpenEndpoint instance.</p>
 
         <form class="auth-form" @submit.prevent="submit">
           <div v-if="error" class="auth-error">{{ error }}</div>
