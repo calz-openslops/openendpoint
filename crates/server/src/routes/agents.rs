@@ -41,6 +41,7 @@ pub struct AgentCard {
     pub last_seen: Option<i64>,
     pub enrolled_at: i64,
     pub pending_update: bool,
+    pub update_status: Option<Value>,
     pub disabled: bool,
     pub notes: String,
     pub organization: String,
@@ -56,6 +57,10 @@ pub struct AgentCard {
     pub monitors: Value,
     pub inventory_synced_at: Option<i64>,
     pub custom_fields: Value,
+    pub last_ip: String,
+    pub connected_via: String,
+    pub hardware_id: String,
+    pub serial_number: String,
     pub cpu_pct: Option<f64>,
     pub mem_used: Option<i64>,
     pub mem_total: Option<i64>,
@@ -111,11 +116,12 @@ fn agent_json(card: &AgentCard, online_window_ms: i64) -> Value {
 
 const AGENT_SELECT: &str = r#"
 SELECT a.id, a.name, a.hostname, a.os, a.platform, a.arch, a.version, a.tags,
-       a.last_seen, a.enrolled_at, a.pending_update, a.disabled, a.notes,
+       a.last_seen, a.enrolled_at, a.pending_update, a.update_status, a.disabled, a.notes,
        a.organization, a.location, a.department, a.assigned_user, a.asset_tag,
        a.mac_addresses, a.cpu_model,
        COALESCE(NULLIF(a.gpu_model, ''), NULLIF(m.extra->>'gpu_name', ''), '') AS gpu_model,
        a.ram_detail, a.storage_drives, a.monitors, a.inventory_synced_at, a.custom_fields,
+       a.last_ip, a.connected_via, a.hardware_id, a.serial_number,
        m.cpu_pct, m.mem_used, m.mem_total, m.cpu_temp_c, m.gpu_temp_c, m.gpu_pct,
        m.system_power_w, m.cpu_power_w, m.gpu_power_w, m.net_rx_bps, m.net_tx_bps,
        m.disk_used, m.disk_total, m.uptime_s, m.fps_avg, m.fps_low1,
@@ -142,10 +148,12 @@ pub async fn list_agents(State(state): State<SharedState>) -> ApiResult<Value> {
         .iter()
         .filter(|a| a["online"].as_bool().unwrap_or(false))
         .count();
+    let public_url = crate::state::public_url(&state).await.unwrap_or_default();
     Ok(Json(json!({
         "agents": agents,
         "total": agents.len(),
         "online": online,
+        "public_url": public_url,
     })))
 }
 
@@ -321,10 +329,101 @@ pub async fn push_update(
         return Err(AppError::NotFound("endpoint not found".into()));
     }
     invalidate_agent_auth_cache(&state, &id).await;
+    state.broadcast(json!({"type": "agent_updated", "agent_id": id}));
     audit(&state, &claims.username, "agent.push_update", &id).await;
     Ok(Json(
-        json!({"ok": true, "message": "agent will update on next check-in"}),
+        json!({"ok": true, "message": "agent will update silently on next check-in"}),
     ))
+}
+
+pub async fn cancel_pending_update(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+    sqlx::query("UPDATE agents SET pending_update = FALSE WHERE id = $1")
+        .bind(&id)
+        .execute(&state.db)
+        .await?;
+    invalidate_agent_auth_cache(&state, &id).await;
+    state.broadcast(json!({"type": "agent_updated", "agent_id": id}));
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+pub struct BatchPushUpdateInput {
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub all_outdated: bool,
+}
+
+pub async fn push_update_batch(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<BatchPushUpdateInput>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+
+    let target_ids: Vec<String> = if !body.agent_ids.is_empty() {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM agents WHERE id = ANY($1) AND disabled = FALSE",
+        )
+        .bind(&body.agent_ids)
+        .fetch_all(&state.db)
+        .await?;
+        rows.into_iter().map(|(id,)| id).collect()
+    } else if body.all {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT id FROM agents WHERE disabled = FALSE")
+                .fetch_all(&state.db)
+                .await?;
+        rows.into_iter().map(|(id,)| id).collect()
+    } else if body.all_outdated {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT a.id
+             FROM agents a
+             JOIN agent_versions v
+               ON v.platform = a.platform AND v.arch = a.arch AND v.is_latest = TRUE
+             WHERE a.disabled = FALSE AND a.version <> v.version",
+        )
+        .fetch_all(&state.db)
+        .await?;
+        rows.into_iter().map(|(id,)| id).collect()
+    } else {
+        return Err(AppError::bad("select at least one device or choose all / all_outdated"));
+    };
+
+    if target_ids.is_empty() {
+        return Ok(Json(json!({"ok": true, "queued": 0, "message": "All selected devices are already up to date."})));
+    }
+
+    sqlx::query("UPDATE agents SET pending_update = TRUE WHERE id = ANY($1)")
+        .bind(&target_ids)
+        .execute(&state.db)
+        .await?;
+
+    for id in &target_ids {
+        invalidate_agent_auth_cache(&state, id).await;
+    }
+
+    audit(
+        &state,
+        &claims.username,
+        "agent.push_update_batch",
+        &format!("queued {} device(s)", target_ids.len()),
+    )
+    .await;
+    state.broadcast(json!({"type": "agent_updated"}));
+
+    Ok(Json(json!({
+        "ok": true,
+        "queued": target_ids.len(),
+        "message": format!("Silent update queued for {} device(s) — will apply on next check-in.", target_ids.len()),
+    })))
 }
 
 pub async fn audit(state: &SharedState, actor: &str, action: &str, detail: &str) {

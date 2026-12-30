@@ -58,6 +58,8 @@ services:
       OPENENDPOINT_PGDATABASE: ${POSTGRES_DB:-openendpoint}
       OPENENDPOINT_REDIS_URL: redis://redis:6379/0
       OPENENDPOINT_DB_MAX_CONNS: ${OPENENDPOINT_DB_MAX_CONNS:-32}
+      # Optional public HTTPS URL behind Caddy / Nginx / Cloudflare Tunnel (e.g. https://endpoint.yourdomain.com)
+      OPENENDPOINT_PUBLIC_URL: ${OPENENDPOINT_PUBLIC_URL:-}
       # Administrator bootstrap/recovery. See .env.example and the README.
       OPENENDPOINT_ADMIN_USERNAME: ${OPENENDPOINT_ADMIN_USERNAME:-admin}
       OPENENDPOINT_ADMIN_PASSWORD: ${OPENENDPOINT_ADMIN_PASSWORD:-}

@@ -119,6 +119,13 @@ const router = createRouter({
       component: () => import('./views/CustomDashboardsView.vue'),
       meta: { toolId: 'tool6', title: 'Tool 6 · Custom Dashboards' },
     },
+    // Tool 7: Device Map (Free OpenStreetMap + GPS/IP Last-Known Location)
+    {
+      path: '/tools/map',
+      name: 'tool7-map',
+      component: () => import('./views/MapView.vue'),
+      meta: { toolId: 'tool7', title: 'Tool 7 · Device Map' },
+    },
     // Shared System Pages
     {
       path: '/endpoints',

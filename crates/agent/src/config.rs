@@ -13,6 +13,8 @@ pub struct AgentSettings {
     pub tags: Vec<String>,
     #[serde(default)]
     pub insecure_tls: bool,
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
     #[serde(default = "default_interval")]
     pub interval_secs: u64,
     #[serde(default = "default_log_interval")]

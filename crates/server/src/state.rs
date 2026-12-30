@@ -87,6 +87,20 @@ pub async fn get_bool(state: &AppState, key: &str, default: bool) -> bool {
     }
 }
 
+/// Resolve configured public HTTPS/HTTP endpoint URL (DB setting or OPENENDPOINT_PUBLIC_URL env).
+pub async fn public_url(state: &AppState) -> Option<String> {
+    if let Ok(Some(val)) = get_setting(state, "public_url").await {
+        let trimmed = val.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    std::env::var("OPENENDPOINT_PUBLIC_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// Build the runtime agent config from server settings (cached in Redis).
 pub async fn agent_config(state: &AppState) -> openendpoint_common::AgentConfig {
     if let Some(cached) = state
@@ -116,6 +130,9 @@ pub async fn agent_config(state: &AppState) -> openendpoint_common::AgentConfig 
         .ok()
         .flatten()
         .filter(|s| !s.is_empty());
+    if get_bool(state, "auto_migrate_agents", false).await {
+        c.server_url = public_url(state).await;
+    }
     state.cache.set_json("oe:agent_config", &c, SETTING_TTL_SECS).await;
     c
 }

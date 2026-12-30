@@ -54,6 +54,28 @@ fn passes(op: &str, value: f64, threshold: f64) -> bool {
     }
 }
 
+pub async fn emit_missing_device_alert(
+    state: &SharedState,
+    agent: &AgentRow,
+    message: &str,
+) -> Result<Option<AlertRow>, sqlx::Error> {
+    emit_alert(
+        state,
+        agent,
+        None,
+        "critical",
+        &format!("🚨 Missing device detected online: {}", agent.name),
+        message,
+        Some(&format!("missing-device-{}", agent.id)),
+        json!({
+            "kind": "missing_device",
+            "threat_level": "emergency",
+            "fingerprint": format!("missing-device-{}", agent.id),
+        }),
+    )
+    .await
+}
+
 pub async fn load_rules(
     state: &SharedState,
     kind: &str,

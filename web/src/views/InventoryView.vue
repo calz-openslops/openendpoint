@@ -36,11 +36,15 @@ const DATA_SOURCE_OPTIONS = [
   { value: 'agent.note', label: 'Agent · Note (editable)', defaultName: 'Note', width: 220 },
   { value: 'agent.os', label: 'Agent · Operating System', defaultName: 'OS', width: 145 },
   { value: 'agent.version', label: 'Agent · Agent Version', defaultName: 'Agent Version', width: 115 },
+  { value: 'agent.hardware_id', label: 'Agent · Unique Hardware ID', defaultName: 'Hardware ID', width: 185 },
+  { value: 'agent.serial_number', label: 'Agent · BIOS Serial Number', defaultName: 'Serial Number', width: 165 },
   { value: 'auto_no', label: 'Auto · Row Number (1, 2, 3…)', defaultName: 'No', width: 56 },
 ]
 
 const QUICK_INSERT_SOURCES = [
   'agent.gpu',
+  'agent.serial_number',
+  'agent.hardware_id',
   'agent.organization',
   'agent.department',
   'agent.assigned_user',
@@ -62,6 +66,8 @@ const READONLY_SOURCES = new Set([
   'agent.status',
   'agent.os',
   'agent.version',
+  'agent.hardware_id',
+  'agent.serial_number',
 ])
 
 const operator = computed(() => canOperate())
@@ -198,6 +204,10 @@ function rawCellValue(agent: Agent, col: InventoryColumn, rowIndex: number): str
       return `${agent.os} / ${agent.arch}`
     case 'agent.version':
       return agent.version ? `v${agent.version}` : ''
+    case 'agent.hardware_id':
+      return agent.hardware_id || ''
+    case 'agent.serial_number':
+      return agent.serial_number || ''
     default:
       return agent.custom_fields?.[col.col_key] ?? ''
   }

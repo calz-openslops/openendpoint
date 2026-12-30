@@ -53,6 +53,76 @@ export interface InventoryAutoRule {
   created_at: number
 }
 
+export interface MapDevice {
+  id: string
+  name: string
+  hostname: string
+  os: string
+  arch: string
+  version: string
+  disabled: boolean
+  online: boolean
+  last_seen: number | null
+  last_ip: string
+  connected_via: string
+  organization: string
+  location: string
+  department: string
+  assigned_user: string
+  category: string
+  last_lat: number | null
+  last_lng: number | null
+  location_accuracy_m: number | null
+  location_source: string
+  location_label: string
+  location_isp: string
+  location_updated_at: number | null
+  is_missing: boolean
+  missing_note: string
+  missing_marked_at: number | null
+  battery_pct: number | null
+}
+
+export interface MapHistoryPoint {
+  id: number
+  lat: number
+  lng: number
+  accuracy_m: number | null
+  source: string
+  label: string
+  ip: string
+  isp: string
+  ts: number
+}
+
+export interface HardwarePart {
+  id: number
+  agent_id: string
+  part_type: 'monitor' | 'cpu' | 'gpu' | 'ram' | 'storage' | string
+  part_key: string
+  part_label: string
+  meta: Record<string, any>
+  status: 'active' | 'pending_removal' | 'archived' | string
+  first_seen_at: number
+  last_seen_at: number
+  missing_since: number | null
+}
+
+export interface HardwareHistoryItem {
+  id: number
+  agent_id: string
+  part_type: 'monitor' | 'cpu' | 'gpu' | 'ram' | 'storage' | string
+  change_type: 'replaced' | 'upgraded' | 'removed' | 'added' | string
+  old_label: string
+  new_label: string
+  old_meta: Record<string, any>
+  new_meta: Record<string, any>
+  first_seen_at: number | null
+  last_seen_at: number | null
+  recorded_at: number
+  note: string
+}
+
 export interface Agent {
   id: string
   name: string
@@ -65,6 +135,13 @@ export interface Agent {
   last_seen: number | null
   enrolled_at: number
   pending_update: boolean
+  update_status?: {
+    from_version?: string
+    to_version?: string
+    success?: boolean
+    message?: string
+    ts?: number
+  } | null
   disabled: boolean
   notes: string
   organization?: string
@@ -80,6 +157,10 @@ export interface Agent {
   monitors?: MonitorInfo[]
   inventory_synced_at?: number | null
   custom_fields?: Record<string, string>
+  last_ip?: string
+  connected_via?: string
+  hardware_id?: string
+  serial_number?: string
   online: boolean
   cpu_pct: number | null
   mem_pct: number | null

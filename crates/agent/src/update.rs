@@ -70,16 +70,21 @@ pub async fn apply_update(
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let new_path = state_dir.join("openendpoint-agent.new.exe");
         std::fs::write(&new_path, &bytes)?;
         let script = state_dir.join("openendpoint-updater.ps1");
         let body = format!(
             "$ErrorActionPreference='SilentlyContinue'\n\
-             Start-Sleep -Seconds 3\n\
+             Start-Sleep -Seconds 2\n\
              $new={new}\n$exe={exe}\n$cfg={cfg}\n\
              Stop-ScheduledTask -TaskName 'OpenEndpointAgent'\n\
              Start-Sleep -Seconds 2\n\
-             Copy-Item -Force $new $exe\n\
+             Stop-Process -Name 'openendpoint-agent' -Force\n\
+             for ($i = 0; $i -lt 8; $i++) {{\n\
+               try {{ Copy-Item -Force -ErrorAction Stop $new $exe; break }} catch {{ Start-Sleep -Milliseconds 800; Stop-Process -Name 'openendpoint-agent' -Force }}\n\
+             }}\n\
              $task = Get-ScheduledTask -TaskName 'OpenEndpointAgent'\n\
              if ($task) {{ Start-ScheduledTask -TaskName 'OpenEndpointAgent' }} else {{ Start-Process -FilePath $exe -ArgumentList @('run','--config',$cfg) -WindowStyle Hidden }}\n\
              Remove-Item -Force $new\nRemove-Item -Force $PSCommandPath\n\
@@ -90,7 +95,7 @@ pub async fn apply_update(
         );
         std::fs::write(&script, body)?;
         let tr = format!(
-            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
+            "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",
             script.display()
         );
         let status = std::process::Command::new("schtasks.exe")
@@ -98,12 +103,14 @@ pub async fn apply_update(
                 "/Create", "/TN", "OpenEndpointAgentUpdater", "/TR", &tr,
                 "/SC", "ONCE", "/ST", "23:59", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
         if !matches!(status, Ok(s) if s.success()) {
             anyhow::bail!("failed to create updater task");
         }
         let _ = std::process::Command::new("schtasks.exe")
             .args(["/Run", "/TN", "OpenEndpointAgentUpdater"])
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
 

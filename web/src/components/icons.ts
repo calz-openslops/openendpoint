@@ -56,6 +56,7 @@ const icons: Record<string, string[]> = {
   lock: ['M5 11h14v10H5z', 'M8 11V7a4 4 0 0 1 8 0v4'],
   monitor: ['M3 4h18v12H3z', 'M8 20h8', 'M12 16v4'],
   laptop: ['M4 5h16v11H4z', 'M2 19h20'],
+  mapPin: ['M21 10c0 7-9 13-9 13S3 17 3 10a9 9 0 1 1 18 0z', 'M12 13a3 3 0 1 0 0-6 3 3 0 0 0 0 6z'],
   arrowUp: ['M12 19V5', 'M5 12l7-7 7 7'],
   arrowDown: ['M12 5v14', 'M19 12l-7 7-7-7'],
 }

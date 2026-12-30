@@ -46,6 +46,23 @@ enum Command {
         tags: Vec<String>,
         #[arg(long)]
         insecure: bool,
+        /// Optional path to a custom root CA certificate (PEM) for internal HTTPS proxies.
+        #[arg(long, value_name = "PATH")]
+        ca_cert: Option<String>,
+    },
+    /// Point an already-enrolled agent to a new HTTPS/HTTP server URL (e.g. after setting up Caddy/reverse proxy).
+    SetServer {
+        /// New OpenEndpoint server URL (e.g. https://endpoint.yourdomain.com)
+        server: String,
+        /// Skip TLS certificate verification (lab/self-signed only).
+        #[arg(long)]
+        insecure: bool,
+        /// Optional path to a custom root CA certificate (PEM).
+        #[arg(long, value_name = "PATH")]
+        ca_cert: Option<String>,
+        /// Save without testing /api/health first.
+        #[arg(long)]
+        skip_test: bool,
     },
     /// Run the low-resource collection and remote administration loop (default).
     Run {
@@ -93,23 +110,37 @@ async fn main() -> Result<()> {
             name,
             tags,
             insecure,
+            ca_cert,
         } => {
-            if !(server.starts_with("http://") || server.starts_with("https://")) {
-                anyhow::bail!("server URL must start with http:// or https://");
+            let server = openendpoint_common::normalize_server_url(&server)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if server.is_empty() {
+                anyhow::bail!("server URL must start with https:// or http://");
             }
             info!(%server, "enrolling agent");
-            let response =
-                client::enroll(&server, &key, name.as_deref().unwrap_or(""), &tags, insecure)
-                    .await?;
+            let hw = collector::collect_hardware_identity();
+            let response = client::enroll(
+                &server,
+                &key,
+                name.as_deref().unwrap_or(""),
+                &tags,
+                insecure,
+                ca_cert.as_deref(),
+                hw.hardware_id.clone(),
+                hw.serial_number.clone(),
+                hw.physical_macs.clone(),
+            )
+            .await?;
             let host = config::hostname();
             let settings = AgentSettings {
-                server_url: server.trim_end_matches('/').to_string(),
+                server_url: server,
                 agent_key: response.agent_key,
                 agent_id: response.agent_id.clone(),
                 name: name.unwrap_or_else(|| host.clone()),
                 hostname: host,
                 tags,
                 insecure_tls: insecure,
+                ca_cert_path: ca_cert,
                 interval_secs: response.config.interval_secs,
                 log_interval_secs: response.config.log_interval_secs,
                 heartbeat_secs: response.config.heartbeat_secs,
@@ -121,6 +152,7 @@ async fn main() -> Result<()> {
             };
             settings.save(&config_path)?;
             println!("✅ Agent enrolled successfully.");
+            println!("   server:   {}", settings.server_url);
             println!("   agent id: {}", response.agent_id);
             println!("   config:   {}", config_path.display());
             println!();
@@ -128,6 +160,42 @@ async fn main() -> Result<()> {
             println!("   sudo openendpoint-agent install-service");
             println!("or open the native updater UI:");
             println!("   openendpoint-agent ui");
+        }
+        Command::SetServer {
+            server,
+            insecure,
+            ca_cert,
+            skip_test,
+        } => {
+            let normalized = openendpoint_common::normalize_server_url(&server)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if normalized.is_empty() {
+                anyhow::bail!("server URL must start with https:// or http://");
+            }
+            let mut settings = AgentSettings::load(&config_path)?;
+            let next_ca = ca_cert.or_else(|| settings.ca_cert_path.clone());
+            if !skip_test {
+                println!("→ Testing connection to {normalized}/api/health …");
+                let probe = client::ApiClient::new(
+                    &normalized,
+                    &settings.agent_key,
+                    insecure,
+                    next_ca.as_deref(),
+                )?;
+                probe.check_health().await.with_context(|| {
+                    format!("could not verify {normalized} (use --skip-test to force)")
+                })?;
+            }
+            let old = settings.server_url.clone();
+            settings.server_url = normalized.clone();
+            settings.insecure_tls = insecure;
+            settings.ca_cert_path = next_ca;
+            settings.save(&config_path)?;
+            println!("✅ Updated server endpoint:");
+            println!("   from:   {old}");
+            println!("   to:     {normalized}");
+            println!("   config: {}", config_path.display());
+            println!("Restart the OpenEndpoint service to apply immediately.");
         }
         Command::Run { once } => {
             let settings = AgentSettings::load(&config_path).with_context(|| {
@@ -146,11 +214,45 @@ async fn main() -> Result<()> {
         }
         Command::Status => {
             let settings = AgentSettings::load(&config_path)?;
+            let transport = if settings.server_url.starts_with("https://") {
+                if settings.insecure_tls {
+                    "HTTPS (TLS verify disabled)"
+                } else if settings.ca_cert_path.is_some() {
+                    "HTTPS (custom CA)"
+                } else {
+                    "HTTPS (verified)"
+                }
+            } else {
+                "HTTP"
+            };
             println!("OpenEndpoint agent {}", env!("CARGO_PKG_VERSION"));
             println!("  name:      {}", settings.name);
-            println!("  hostname:  {}", settings.hostname);
+            println!("  hostname:  {} (live OS: {})", settings.hostname, config::hostname());
             println!("  agent id:  {}", settings.agent_id);
-            println!("  server:    {}", settings.server_url);
+            let hw = collector::collect_hardware_identity();
+            if let Some(hid) = hw.hardware_id {
+                println!("  device id: {hid}");
+            }
+            if let Some(sn) = hw.serial_number {
+                println!("  serial:    {sn}");
+            }
+            let mut probe_collector = collector::Collector::new();
+            let sample = probe_collector.collect(&settings);
+            println!(
+                "  thermals:  CPU {} / GPU {}",
+                sample
+                    .cpu_temp_c
+                    .map(|t| format!("{t:.1}°C"))
+                    .unwrap_or_else(|| "unavailable".into()),
+                sample
+                    .gpu_temp_c
+                    .map(|t| format!("{t:.1}°C"))
+                    .unwrap_or_else(|| "unavailable".into()),
+            );
+            println!("  server:    {} [{}]", settings.server_url, transport);
+            if let Some(ca) = &settings.ca_cert_path {
+                println!("  ca cert:   {ca}");
+            }
             println!("  key:       {}", settings.masked_key());
             println!(
                 "  interval:  {}s metrics / {}s logs",
@@ -202,14 +304,34 @@ fn init_logging(state_dir: &std::path::Path) {
 
 async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> Result<()> {
     std::fs::create_dir_all(&cfg.state_dir)?;
-    let client = client::ApiClient::new(&cfg.server_url, &cfg.agent_key, cfg.insecure_tls)?;
+    let mut client = client::ApiClient::new(
+        &cfg.server_url,
+        &cfg.agent_key,
+        cfg.insecure_tls,
+        cfg.ca_cert_path.as_deref(),
+    )?;
     let mut collector = collector::Collector::new();
     let mut log_collector = logs::LogCollector::new(&cfg.state_path());
     let mut emergency = remote_exec::EmergencyController::new();
+    let hw_identity = collector::collect_hardware_identity();
+
+    // Sync live OS hostname right at startup so PC renames reflect immediately
+    let live_host = config::hostname();
+    if !live_host.is_empty() && live_host != "unknown-host" && live_host != cfg.hostname {
+        let old_host = cfg.hostname.clone();
+        cfg.hostname = live_host.clone();
+        if cfg.name == old_host {
+            cfg.name = live_host.clone();
+        }
+        let _ = cfg.save(&config_path);
+        info!(from = %old_host, to = %live_host, "detected OS hostname change; updated agent config");
+    }
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
         agent = %cfg.name,
+        hostname = %cfg.hostname,
+        hardware_id = hw_identity.hardware_id.as_deref().unwrap_or("none"),
         server = %cfg.server_url,
         "OpenEndpoint agent starting (low-resource mode)"
     );
@@ -227,11 +349,14 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
     if once {
         let metrics = collector.collect(&cfg);
         let inventory = Some(collector.collect_inventory());
+        let location = collector.collect_location();
         let log_items = log_collector.collect();
         let payload = IngestRequest {
             protocol: PROTOCOL_VERSION,
             agent_version: env!("CARGO_PKG_VERSION").into(),
             hostname: cfg.hostname.clone(),
+            hardware_id: hw_identity.hardware_id.clone(),
+            serial_number: hw_identity.serial_number.clone(),
             os: std::env::consts::OS.into(),
             platform: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
@@ -239,6 +364,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
             backlog: Vec::new(),
             logs: log_items,
             inventory,
+            location,
             update_status: pending_status,
         };
         let response = client.ingest(&payload).await?;
@@ -262,11 +388,28 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
     let mut next_heartbeat = Instant::now();
     let mut last_error_log: Option<Instant> = None;
     let mut last_update_attempt: Option<Instant> = None;
+    let mut last_migrate_attempt: Option<Instant> = None;
+    let mut next_hostname_check = Instant::now() + Duration::from_secs(60);
 
     loop {
         let now = Instant::now();
         let mut current_metrics: Option<MetricsSample> = None;
         let mut current_inventory = None;
+        let mut current_location = None;
+
+        if now >= next_hostname_check {
+            next_hostname_check = now + Duration::from_secs(60);
+            let live_host = config::hostname();
+            if !live_host.is_empty() && live_host != "unknown-host" && live_host != cfg.hostname {
+                let old_host = cfg.hostname.clone();
+                cfg.hostname = live_host.clone();
+                if cfg.name == old_host {
+                    cfg.name = live_host.clone();
+                }
+                let _ = cfg.save(&config_path);
+                info!(from = %old_host, to = %live_host, "OS hostname changed; syncing new hostname");
+            }
+        }
 
         if now >= next_metrics {
             current_metrics = Some(collector.collect(&cfg));
@@ -274,7 +417,8 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         }
         if now >= next_inventory {
             current_inventory = Some(collector.collect_inventory());
-            next_inventory = now + Duration::from_secs(1800); // sync hardware inventory every 30m
+            current_location = collector.collect_location();
+            next_inventory = now + Duration::from_secs(1800); // sync hardware inventory & GPS every 30m
         }
         if now >= next_logs {
             for item in log_collector.collect() {
@@ -288,6 +432,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
 
         let due = current_metrics.is_some()
             || current_inventory.is_some()
+            || current_location.is_some()
             || pending_status.is_some()
             || now >= next_heartbeat;
         if due {
@@ -297,6 +442,8 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                 protocol: PROTOCOL_VERSION,
                 agent_version: env!("CARGO_PKG_VERSION").into(),
                 hostname: cfg.hostname.clone(),
+                hardware_id: hw_identity.hardware_id.clone(),
+                serial_number: hw_identity.serial_number.clone(),
                 os: std::env::consts::OS.into(),
                 platform: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
@@ -304,6 +451,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                 backlog: backlog_send.clone(),
                 logs: logs_send.clone(),
                 inventory: current_inventory,
+                location: current_location,
                 update_status: pending_status.clone(),
             };
 
@@ -320,6 +468,47 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                     }
                     if let Some(server_cfg) = response.config {
                         cfg.apply_server_config(&server_cfg);
+
+                        // Safe zero-downtime migration to a server-configured public HTTPS endpoint URL
+                        if let Some(target_url) = server_cfg
+                            .server_url
+                            .as_deref()
+                            .and_then(|u| openendpoint_common::normalize_server_url(u).ok())
+                            .filter(|u| !u.is_empty() && u != &cfg.server_url)
+                        {
+                            let ready = last_migrate_attempt
+                                .map(|t| t.elapsed() > Duration::from_secs(300))
+                                .unwrap_or(true);
+                            if ready {
+                                last_migrate_attempt = Some(Instant::now());
+                                match client::ApiClient::new(
+                                    &target_url,
+                                    &cfg.agent_key,
+                                    cfg.insecure_tls,
+                                    cfg.ca_cert_path.as_deref(),
+                                ) {
+                                    Ok(next_client) => match next_client.check_health().await {
+                                        Ok(()) => {
+                                            let prev = cfg.server_url.clone();
+                                            cfg.server_url = target_url.clone();
+                                            if let Err(e) = cfg.save(&config_path) {
+                                                warn!(error = %e, "failed to save migrated server_url");
+                                                cfg.server_url = prev;
+                                            } else {
+                                                info!(from = %prev, to = %target_url, "migrated agent endpoint to new server URL");
+                                                client = next_client;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            warn!(target = %target_url, error = %e, "new server URL health check failed; staying on current URL");
+                                        }
+                                    },
+                                    Err(e) => {
+                                        warn!(target = %target_url, error = %e, "invalid new server URL; staying on current URL");
+                                    }
+                                }
+                            }
+                        }
                     }
                     next_heartbeat =
                         Instant::now() + Duration::from_secs(cfg.heartbeat_secs.clamp(10, 600));

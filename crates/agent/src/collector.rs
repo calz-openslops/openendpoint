@@ -3,7 +3,7 @@ use crate::gpu::{GpuSample, GpuSampler};
 use crate::power::CpuPowerSampler;
 #[cfg(target_os = "linux")]
 use crate::power::read_millideg;
-use openendpoint_common::{HardwareInventory, MetricsSample};
+use openendpoint_common::{DeviceLocation, HardwareInventory, MetricsSample};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -155,7 +155,9 @@ impl Collector {
         // --- temperatures ---
         #[cfg(target_os = "linux")]
         let (mut cpu_temp, mut gpu_temp_comp) = linux_hwmon_temps();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let (mut cpu_temp, mut gpu_temp_comp) = (self.windows_wmi_temp(), None);
+        #[cfg(not(any(target_os = "linux", windows)))]
         let (mut cpu_temp, mut gpu_temp_comp) = (None, None);
 
         let (comp_cpu, comp_gpu) = component_temps(&self.components);
@@ -167,10 +169,6 @@ impl Collector {
         }
         if cpu_temp.is_none() {
             cpu_temp = thermal_zone_temp();
-        }
-        #[cfg(windows)]
-        if cpu_temp.is_none() {
-            cpu_temp = self.windows_wmi_temp();
         }
 
         // --- GPU ---
@@ -310,6 +308,12 @@ impl Collector {
             storage_drives,
             monitors,
         }
+    }
+
+    /// Collect optional OS GPS / Wi-Fi Location Services coordinates (100% free built-in OS APIs).
+    /// Runs infrequently (every 30 min) so CPU and battery usage stay near zero.
+    pub fn collect_location(&self) -> Option<DeviceLocation> {
+        collect_os_location()
     }
 
     fn sample_battery(&mut self) -> BatterySample {
@@ -700,6 +704,313 @@ fn collect_gpu_model() -> Option<String> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Free OS GPS / Wi-Fi Location Services (Windows GeoCoordinateWatcher / Linux gpsd & geoclue)
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn collect_os_location() -> Option<DeviceLocation> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+try {
+  Add-Type -AssemblyName System.Device -ErrorAction Stop
+  $w = New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::Default)
+  $w.Start($false)
+  for ($i = 0; $i -lt 24; $i++) {
+    if (-not $w.Position.Location.IsUnknown) { break }
+    if ($w.Permission -eq [System.Device.Location.GeoPositionPermission]::Denied) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $loc = $w.Position.Location
+  $w.Stop()
+  if (-not $loc.IsUnknown) {
+    $acc = if ([double]::IsNaN($loc.HorizontalAccuracy)) { $null } else { [math]::Round($loc.HorizontalAccuracy, 1) }
+    @{ lat = [math]::Round($loc.Latitude, 6); lng = [math]::Round($loc.Longitude, 6); accuracy_m = $acc; source = 'gps' } | ConvertTo-Json -Compress
+  }
+} catch {}
+"#;
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let lat = v.get("lat")?.as_f64()?;
+    let lng = v.get("lng")?.as_f64()?;
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+        return None;
+    }
+    Some(DeviceLocation {
+        lat,
+        lng,
+        accuracy_m: v.get("accuracy_m").and_then(|x| x.as_f64()),
+        source: "gps".into(),
+        label: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn collect_os_location() -> Option<DeviceLocation> {
+    // 1) Hardware GPS receiver via gpsd (`gpspipe -w -n 5`) if installed
+    if let Ok(out) = std::process::Command::new("gpspipe")
+        .args(["-w", "-n", "5"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    if v.get("class").and_then(|c| c.as_str()) == Some("TPV") {
+                        if let (Some(lat), Some(lng)) = (
+                            v.get("lat").and_then(|x| x.as_f64()),
+                            v.get("lon").and_then(|x| x.as_f64()),
+                        ) {
+                            let acc = v
+                                .get("epx")
+                                .and_then(|x| x.as_f64())
+                                .or_else(|| v.get("epy").and_then(|x| x.as_f64()));
+                            return Some(DeviceLocation {
+                                lat,
+                                lng,
+                                accuracy_m: acc,
+                                source: "gps".into(),
+                                label: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) GeoClue2 (`where-am-i -t 4`) if present on Linux laptops
+    for bin in [
+        "/usr/libexec/geoclue-2.0/demos/where-am-i",
+        "/usr/lib/geoclue-2.0/demos/where-am-i",
+        "where-am-i",
+    ] {
+        if let Ok(out) = std::process::Command::new(bin).args(["-t", "4"]).output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut lat = None;
+                let mut lng = None;
+                let mut acc = None;
+                for line in text.lines() {
+                    let l = line.trim();
+                    if let Some(rest) = l.strip_prefix("Latitude:") {
+                        lat = rest.trim().trim_end_matches('°').parse::<f64>().ok();
+                    } else if let Some(rest) = l.strip_prefix("Longitude:") {
+                        lng = rest.trim().trim_end_matches('°').parse::<f64>().ok();
+                    } else if let Some(rest) = l.strip_prefix("Accuracy:") {
+                        acc = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|n| n.parse::<f64>().ok());
+                    }
+                }
+                if let (Some(lat), Some(lng)) = (lat, lng) {
+                    return Some(DeviceLocation {
+                        lat,
+                        lng,
+                        accuracy_m: acc,
+                        source: "gps".into(),
+                        label: None,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn collect_os_location() -> Option<DeviceLocation> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Stable Hardware Identity (SMBIOS BIOS UUID -> Board/BIOS Serial -> Physical MAC -> Machine ID)
+// Survives Windows/Linux OS reinstalls, disk wipes, agent reinstalls, and hostname renames.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct HardwareIdentity {
+    pub hardware_id: Option<String>,
+    pub serial_number: Option<String>,
+    pub physical_macs: Vec<String>,
+}
+
+fn is_valid_hw_token(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 4 {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    const INVALID: &[&str] = &[
+        "00000000-0000-0000-0000-000000000000",
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        "03000200-0400-0500-0006-000700080009",
+        "to be filled by o.e.m.",
+        "default string",
+        "system serial number",
+        "chassis serial number",
+        "base board serial number",
+        "not specified",
+        "not available",
+        "none",
+        "n/a",
+        "invalid",
+        "unknown",
+        "oem",
+    ];
+    if INVALID.iter().any(|bad| low == *bad) {
+        return None;
+    }
+    if s.chars().all(|c| c == '0' || c == '-' || c == 'f' || c == 'F') {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn hash_hw_id(kind: &str, value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update(b":");
+    h.update(value.trim().to_ascii_uppercase().as_bytes());
+    let digest = hex::encode(h.finalize());
+    format!("oe_hw_{}", &digest[..24])
+}
+
+pub fn collect_physical_macs() -> Vec<String> {
+    let networks = Networks::new_with_refreshed_list();
+    let mut macs = Vec::new();
+    for (name, data) in networks.iter() {
+        let n = name.to_ascii_lowercase();
+        if n == "lo"
+            || n.starts_with("docker")
+            || n.starts_with("veth")
+            || n.starts_with("br-")
+            || n.starts_with("virbr")
+            || n.starts_with("tun")
+            || n.starts_with("tap")
+            || n.starts_with("wg")
+            || n.contains("vmware")
+            || n.contains("virtual")
+            || n.contains("hyper-v")
+            || n.contains("vethernet")
+            || n.contains("loopback")
+            || n.contains("tailscale")
+            || n.contains("zerotier")
+        {
+            continue;
+        }
+        let mac = data.mac_address().to_string().to_ascii_uppercase();
+        if mac.is_empty() || mac == "00:00:00:00:00:00" {
+            continue;
+        }
+        if !macs.contains(&mac) {
+            macs.push(mac);
+        }
+    }
+    macs.sort();
+    macs
+}
+
+#[cfg(windows)]
+fn read_dmi_ids() -> (Option<String>, Option<String>, Option<String>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$prod = Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue | Select-Object -First 1
+$bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue | Select-Object -First 1
+$board = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1
+@{ uuid = "$($prod.UUID)"; bios_serial = "$($bios.SerialNumber)"; board_serial = "$($board.SerialNumber)" } | ConvertTo-Json -Compress
+"#;
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return (None, None, None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
+        return (None, None, None);
+    };
+    let uuid = v.get("uuid").and_then(|x| x.as_str()).and_then(is_valid_hw_token);
+    let bios = v
+        .get("bios_serial")
+        .and_then(|x| x.as_str())
+        .and_then(is_valid_hw_token);
+    let board = v
+        .get("board_serial")
+        .and_then(|x| x.as_str())
+        .and_then(is_valid_hw_token);
+    (uuid, bios, board)
+}
+
+#[cfg(target_os = "linux")]
+fn read_dmi_ids() -> (Option<String>, Option<String>, Option<String>) {
+    let read_clean = |p: &str| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| is_valid_hw_token(&s))
+    };
+    let uuid = read_clean("/sys/class/dmi/id/product_uuid");
+    let serial = read_clean("/sys/class/dmi/id/product_serial");
+    let board = read_clean("/sys/class/dmi/id/board_serial")
+        .or_else(|| read_clean("/etc/machine-id"))
+        .or_else(|| read_clean("/var/lib/dbus/machine-id"));
+    (uuid, serial, board)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn read_dmi_ids() -> (Option<String>, Option<String>, Option<String>) {
+    (None, None, None)
+}
+
+pub fn collect_hardware_identity() -> HardwareIdentity {
+    let (uuid, bios_serial, board_serial) = read_dmi_ids();
+    let physical_macs = collect_physical_macs();
+    let serial_number = bios_serial.clone().or_else(|| board_serial.clone());
+
+    let hardware_id = if let Some(u) = uuid {
+        Some(hash_hw_id("uuid", &u))
+    } else if let Some(s) = serial_number.as_ref() {
+        Some(hash_hw_id("serial", s))
+    } else if !physical_macs.is_empty() {
+        Some(hash_hw_id("mac", &physical_macs.join(",")))
+    } else {
+        None
+    };
+
+    HardwareIdentity {
+        hardware_id,
+        serial_number,
+        physical_macs,
+    }
+}
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
@@ -737,20 +1048,28 @@ fn is_cpu_label(label: &str) -> bool {
         || label.contains("package")
         || label.contains("tctl")
         || label.contains("tdie")
+        || label.contains("tccd")
         || label.contains("ccd")
         || label.contains("k10temp")
         || label.contains("zenpower")
+        || label.contains("peci")
+        || label.contains("cputin")
         || label.contains("soc")
+}
+
+fn is_acpi_zone_label(label: &str) -> bool {
+    label.contains("acpi") || label.contains("thermal") || label.contains("tz0")
 }
 
 fn component_temps(components: &Components) -> (Option<f64>, Option<f64>) {
     let mut cpu: Option<f64> = None;
+    let mut acpi: Option<f64> = None;
     let mut gpu: Option<f64> = None;
     for component in components.iter() {
         let Some(t) = component.temperature().map(|t| t as f64) else {
             continue;
         };
-        if !(t > -20.0 && t < 150.0) {
+        if !(t > 5.0 && t < 135.0) {
             continue;
         }
         let label = component.label().to_ascii_lowercase();
@@ -758,9 +1077,11 @@ fn component_temps(components: &Components) -> (Option<f64>, Option<f64>) {
             gpu = Some(gpu.map_or(t, |v: f64| v.max(t)));
         } else if is_cpu_label(&label) {
             cpu = Some(cpu.map_or(t, |v: f64| v.max(t)));
+        } else if is_acpi_zone_label(&label) {
+            acpi = Some(acpi.map_or(t, |v: f64| v.max(t)));
         }
     }
-    (cpu, gpu)
+    (cpu.or(acpi), gpu)
 }
 
 #[cfg(target_os = "linux")]
@@ -791,6 +1112,9 @@ fn linux_hwmon_temps_from(root: &std::path::Path) -> (Option<f64>, Option<f64>) 
             || driver.contains("zenpower")
             || driver.contains("fam15h")
             || driver.contains("via_cputemp")
+            || driver.contains("dell_smm")
+            || driver.contains("thinkpad")
+            || driver.contains("asus-ec-sensors")
             || driver.contains("cpu")
             || driver.contains("soc");
         let acpi_driver = driver.contains("acpi");
@@ -857,7 +1181,7 @@ fn thermal_zone_temp() -> Option<f64> {
 #[cfg(windows)]
 impl Collector {
     fn windows_wmi_temp(&mut self) -> Option<f64> {
-        const TTL: Duration = Duration::from_secs(60);
+        const TTL: Duration = Duration::from_secs(15);
         if let Some((at, value)) = self.wmi_temp {
             if at.elapsed() < TTL {
                 return value;
@@ -873,10 +1197,82 @@ impl Collector {
 fn read_windows_wmi_temp() -> Option<f64> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = "\
-$v = Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature \
--ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty CurrentTemperature; \
-if ($v) { [math]::Round(($v / 10) - 273.15, 1) }";
+    // Multi-tier Windows CPU temperature probe (zero kernel drivers required in our agent):
+    // 1) LibreHardwareMonitor WMI (exact die temp on Ryzen 7000/9000 & Intel 12th-15th gen)
+    // 2) OpenHardwareMonitor WMI
+    // 3) HWiNFO64 Virtual Sensor Bus registry (if enabled)
+    // 4) Win32_PerfFormattedData_Counters_ThermalZoneInformation (HighPrecisionTemperature)
+    // 5) MSAcpi_ThermalZoneTemperature (scans all zones, picking highest valid reading)
+    // 6) Win32_TemperatureProbe (Dell/HP/Lenovo enterprise workstations & servers)
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+function Emit($c) {
+  if ($null -ne $c -and $c -gt 10 -and $c -lt 125) {
+    Write-Output ([math]::Round([double]$c, 1))
+    exit 0
+  }
+}
+
+# 1 & 2: LibreHardwareMonitor / OpenHardwareMonitor WMI
+foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
+  $sensors = @(Get-CimInstance -Namespace $ns -ClassName Sensor -Filter "SensorType='Temperature'" 2>$null)
+  if ($sensors.Count -gt 0) {
+    $pick = $sensors | Where-Object { $_.Name -match 'CPU Package|Core \(Tctl/Tdie\)|Tctl|Tdie|Core Max|Core Average|CPU Core|CCD1' } | Select-Object -First 1
+    if (-not $pick) { $pick = $sensors | Where-Object { $_.Identifier -match 'cpu' } | Select-Object -First 1 }
+    if ($pick -and $pick.Value) { Emit $pick.Value }
+  }
+}
+
+# 3: HWiNFO64 Virtual Sensor Bus (Registry)
+foreach ($regPath in @('HKCU:\Software\HWiNFO64\VSB', 'HKLM:\Software\HWiNFO64\VSB')) {
+  if (Test-Path $regPath) {
+    $props = Get-ItemProperty $regPath 2>$null
+    if ($props) {
+      foreach ($p in $props.PSObject.Properties) {
+        if ($p.Name -match '^Label(\d+)$' -and $p.Value -match 'CPU \(Tctl/Tdie\)|CPU Package|Core Temperatures|CPU Die') {
+          $idx = $Matches[1]
+          $raw = $props."ValueRaw$idx"
+          if ($raw) { Emit ([double]$raw) }
+        }
+      }
+    }
+  }
+}
+
+# 4: PerfFormattedData ThermalZoneInformation (often works on Win10/11 when MSAcpi fails)
+$tz = @(Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation 2>$null)
+$best = $null
+foreach ($z in $tz) {
+  $c = $null
+  if ($z.HighPrecisionTemperature -and $z.HighPrecisionTemperature -gt 2800) {
+    $c = ($z.HighPrecisionTemperature / 10.0) - 273.15
+  } elseif ($z.Temperature -and $z.Temperature -gt 280) {
+    $c = $z.Temperature - 273.15
+  }
+  if ($c -gt 10 -and $c -lt 125 -and ($null -eq $best -or $c -gt $best)) { $best = $c }
+}
+if ($null -ne $best) { Emit $best }
+
+# 5: MSAcpi_ThermalZoneTemperature (scan all zones, ignore dummy 0 / 27.8C if higher real zone exists)
+$acpi = @(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature 2>$null)
+$best = $null
+foreach ($a in $acpi) {
+  if ($a.CurrentTemperature -and $a.CurrentTemperature -gt 2800) {
+    $c = ($a.CurrentTemperature / 10.0) - 273.15
+    if ($c -gt 10 -and $c -lt 125 -and ($null -eq $best -or $c -gt $best)) { $best = $c }
+  }
+}
+if ($null -ne $best) { Emit $best }
+
+# 6: Win32_TemperatureProbe (OEM enterprise boards)
+$probes = @(Get-CimInstance -ClassName Win32_TemperatureProbe 2>$null)
+foreach ($p in $probes) {
+  if ($p.CurrentReading) {
+    $c = [double]$p.CurrentReading / 10.0
+    if ($c -gt 10 -and $c -lt 125) { Emit $c }
+  }
+}
+"#;
     let output = std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -893,8 +1289,8 @@ if ($v) { [math]::Round(($v / 10) - 273.15, 1) }";
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let celsius: f64 = text.trim().replace(',', ".").parse().ok()?;
-    if celsius > -20.0 && celsius < 150.0 {
+    let celsius: f64 = text.lines().next()?.trim().replace(',', ".").parse().ok()?;
+    if celsius > 10.0 && celsius < 125.0 {
         Some(celsius)
     } else {
         None

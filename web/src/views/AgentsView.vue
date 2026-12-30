@@ -18,12 +18,14 @@ const statusFilter = ref('all')
 const showDeploy = ref(false)
 const showSettings = ref(false)
 const enrollmentKey = ref('')
-const serverVersion = ref('0.1.0')
+const publicUrl = ref('')
+const serverVersion = ref('0.4.1')
 const deployOS = ref<'linux' | 'windows'>('linux')
 const linuxKind = ref<'universal' | 'debian' | 'fedora' | 'arch'>('universal')
 let offLive: (() => void) | undefined
 
-const origin = computed(() => window.location.origin)
+const origin = computed(() => (publicUrl.value || '').trim().replace(/\/+$/, '') || window.location.origin)
+const isHttpsOrigin = computed(() => origin.value.startsWith('https://'))
 const filtered = computed(() =>
   agents.value.filter((a) => {
     const statusOk =
@@ -43,8 +45,9 @@ const pending = computed(() => agents.value.filter((a) => a.pending_update).leng
 async function load() {
   loading.value = true
   try {
-    const res = await api<{ agents: Agent[] }>('/agents')
+    const res = await api<{ agents: Agent[]; public_url?: string }>('/agents')
     agents.value = res.agents
+    if (res.public_url !== undefined) publicUrl.value = res.public_url || ''
   } catch (e: any) {
     toast(e?.message || 'Failed to load agents', 'error')
   } finally {
@@ -58,6 +61,7 @@ async function openDeploy() {
     try {
       const s = await api<Record<string, string>>('/settings')
       enrollmentKey.value = s.enrollment_key || ''
+      if (s.public_url) publicUrl.value = s.public_url
       serverVersion.value = s.version || serverVersion.value
     } catch {
       /* ignore */
@@ -204,10 +208,20 @@ onBeforeUnmount(() => {
                 </div>
               </td>
               <td>
-                <span class="badge" :class="a.disabled ? 'badge-neutral' : a.online ? 'badge-good' : 'badge-warning'">
-                  <span class="status-dot" :class="{ online: a.online && !a.disabled }"></span>
-                  {{ a.disabled ? 'disabled' : a.online ? 'online' : 'offline' }}
-                </span>
+                <div class="inline" style="gap: 6px">
+                  <span class="badge" :class="a.disabled ? 'badge-neutral' : a.online ? 'badge-good' : 'badge-warning'">
+                    <span class="status-dot" :class="{ online: a.online && !a.disabled }"></span>
+                    {{ a.disabled ? 'disabled' : a.online ? 'online' : 'offline' }}
+                  </span>
+                  <span
+                    v-if="a.connected_via"
+                    class="badge"
+                    :class="a.connected_via === 'https' ? 'badge-good' : 'badge-neutral'"
+                    :title="a.last_ip ? `Connected via ${a.connected_via.toUpperCase()} from ${a.last_ip}` : a.connected_via.toUpperCase()"
+                  >
+                    {{ a.connected_via.toUpperCase() }}
+                  </span>
+                </div>
               </td>
               <td><span class="inline" style="text-transform: capitalize"><Icon :name="a.os === 'windows' ? 'monitor' : 'servers'" :size="14" /> {{ a.os }} · {{ a.arch }}</span></td>
               <td>
@@ -233,6 +247,19 @@ onBeforeUnmount(() => {
     </div>
 
     <Modal :open="showDeploy" title="Deploy an OpenEndpoint agent" subtitle="Enrollment key is required once; the agent stores a unique key afterwards." width="780px" @close="showDeploy = false">
+      <div class="mini-stat mb" style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+        <div class="inline wrap" style="gap: 8px">
+          <span class="badge" :class="isHttpsOrigin ? 'badge-good' : 'badge-warning'">
+            <Icon :name="isHttpsOrigin ? 'lock' : 'alert'" :size="12" />
+            {{ isHttpsOrigin ? 'HTTPS' : 'HTTP' }}
+          </span>
+          <span style="font-size: 12.5px">Pointing agents to <code class="mono">{{ origin }}</code></span>
+        </div>
+        <RouterLink to="/settings?tab=deployment" class="btn btn-sm" @click="showDeploy = false">
+          Configure HTTPS domain
+        </RouterLink>
+      </div>
+
       <div class="tabs">
         <button class="tab" :class="{ active: deployOS === 'linux' }" @click="deployOS = 'linux'">Linux</button>
         <button class="tab" :class="{ active: deployOS === 'windows' }" @click="deployOS = 'windows'">Windows</button>

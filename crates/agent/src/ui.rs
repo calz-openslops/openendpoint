@@ -11,7 +11,12 @@ use std::path::{Path, PathBuf};
 /// CLI command: check for or apply an agent update immediately.
 pub async fn cli_update(config_path: &PathBuf, check_only: bool, force: bool) -> Result<()> {
     let cfg = AgentSettings::load(config_path)?;
-    let client = ApiClient::new(&cfg.server_url, &cfg.agent_key, cfg.insecure_tls)?;
+    let client = ApiClient::new(
+        &cfg.server_url,
+        &cfg.agent_key,
+        cfg.insecure_tls,
+        cfg.ca_cert_path.as_deref(),
+    )?;
     let current = env!("CARGO_PKG_VERSION");
 
     println!("OpenEndpoint Agent v{current}");
@@ -46,11 +51,21 @@ pub async fn launch_native_ui(config_path: &PathBuf) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
 
     let (server_url, agent_name, latest_info) = if let Some(ref c) = cfg {
-        let latest = match ApiClient::new(&c.server_url, &c.agent_key, c.insecure_tls) {
+        let latest = match ApiClient::new(
+            &c.server_url,
+            &c.agent_key,
+            c.insecure_tls,
+            c.ca_cert_path.as_deref(),
+        ) {
             Ok(client) => client.check_latest().await.ok().flatten(),
             Err(_) => None,
         };
-        (c.server_url.clone(), c.name.clone(), latest)
+        let proto_tag = if c.server_url.starts_with("https://") {
+            " (HTTPS)"
+        } else {
+            " (HTTP)"
+        };
+        (format!("{}{proto_tag}", c.server_url), c.name.clone(), latest)
     } else {
         ("Not enrolled".to_string(), crate::config::hostname(), None)
     };
@@ -293,7 +308,12 @@ async fn run_linux_update_from_ui(
         println!("No update package published on server.");
         return Ok(());
     };
-    let client = ApiClient::new(&c.server_url, &c.agent_key, c.insecure_tls)?;
+    let client = ApiClient::new(
+        &c.server_url,
+        &c.agent_key,
+        c.insecure_tls,
+        c.ca_cert_path.as_deref(),
+    )?;
     update::apply_update(&client, &c.state_path(), config_path, info).await?;
     println!("Update v{} staged and restarting service.", info.version);
     Ok(())

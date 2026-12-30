@@ -4,6 +4,7 @@ use openendpoint_common::{
     LatestVersionResponse, TaskResultRequest, UpdateInfo,
 };
 use reqwest::Client;
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -13,21 +14,64 @@ pub struct ApiClient {
     pub agent_key: String,
 }
 
+fn build_http_client(
+    insecure_tls: bool,
+    ca_cert_path: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Client> {
+    let mut builder = Client::builder()
+        .user_agent(concat!("OpenEndpointAgent/", env!("CARGO_PKG_VERSION")))
+        .danger_accept_invalid_certs(insecure_tls)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_secs))
+        .pool_max_idle_per_host(2);
+
+    if let Some(path) = ca_cert_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let pem = std::fs::read(Path::new(path))
+            .with_context(|| format!("reading custom CA certificate {path}"))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("parsing PEM CA certificate {path}"))?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+
+    builder.build().context("building HTTP/HTTPS client")
+}
+
 impl ApiClient {
-    pub fn new(server_url: &str, agent_key: &str, insecure_tls: bool) -> Result<Self> {
-        let http = Client::builder()
-            .user_agent(concat!("OpenEndpointAgent/", env!("CARGO_PKG_VERSION")))
-            .danger_accept_invalid_certs(insecure_tls)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(45))
-            .pool_max_idle_per_host(2)
-            .build()
-            .context("building HTTP client")?;
+    pub fn new(
+        server_url: &str,
+        agent_key: &str,
+        insecure_tls: bool,
+        ca_cert_path: Option<&str>,
+    ) -> Result<Self> {
+        let http = build_http_client(insecure_tls, ca_cert_path, 45)?;
         Ok(Self {
             http,
             base: server_url.trim_end_matches('/').to_string(),
             agent_key: agent_key.to_string(),
         })
+    }
+
+    /// Verify that the target server URL responds cleanly on `/api/health`.
+    pub async fn check_health(&self) -> Result<()> {
+        let res = self
+            .http
+            .get(self.url("/api/health"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .with_context(|| format!("reaching {}/api/health", self.base))?;
+        let status = res.status();
+        if !status.is_success() {
+            anyhow::bail!("health check returned HTTP {status}");
+        }
+        let body: serde_json::Value = res.json().await.context("invalid health JSON")?;
+        if body.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            anyhow::bail!("unexpected /api/health payload");
+        }
+        Ok(())
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -131,17 +175,19 @@ pub async fn enroll(
     name: &str,
     tags: &[String],
     insecure_tls: bool,
+    ca_cert_path: Option<&str>,
+    hardware_id: Option<String>,
+    serial_number: Option<String>,
+    mac_addresses: Vec<String>,
 ) -> Result<EnrollResponse> {
-    let http = Client::builder()
-        .user_agent(concat!("OpenEndpointAgent/", env!("CARGO_PKG_VERSION")))
-        .danger_accept_invalid_certs(insecure_tls)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let http = build_http_client(insecure_tls, ca_cert_path, 30)?;
     let payload = EnrollRequest {
         enrollment_key: enrollment_key.to_string(),
         hostname: crate::config::hostname(),
         name: name.to_string(),
+        hardware_id,
+        serial_number,
+        mac_addresses,
         os: std::env::consts::OS.to_string(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),

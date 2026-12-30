@@ -26,6 +26,7 @@ struct Args {
     key: Option<String>,
     name: Option<String>,
     tags: Option<String>,
+    ca_cert: Option<String>,
     insecure: bool,
     uninstall: bool,
     purge: bool,
@@ -81,6 +82,7 @@ fn parse_args() -> anyhow::Result<Args> {
             "--key" | "-k" => out.key = Some(take("--key")?),
             "--name" | "-n" => out.name = Some(take("--name")?),
             "--tags" | "-t" => out.tags = Some(take("--tags")?),
+            "--ca-cert" => out.ca_cert = Some(take("--ca-cert")?),
             "--insecure" => out.insecure = true,
             "--uninstall" | "--remove" => out.uninstall = true,
             "--purge" => out.purge = true,
@@ -105,6 +107,7 @@ fn print_usage() {
          \x20 --key, -k <KEY>          Enrollment key from Settings → Deployment\n\
          \x20 --name, -n <NAME>        Display name for this machine (default: hostname)\n\
          \x20 --tags, -t <a,b>         Comma separated tags\n\
+         \x20 --ca-cert <PATH>         Custom PEM root CA file for private HTTPS proxies\n\
          \x20 --insecure               Skip TLS verification (lab / self-signed only)\n\
          \x20 --uninstall              Remove the scheduled task and service\n\
          \x20 --purge                  With --uninstall, also delete config and state\n\
@@ -165,7 +168,7 @@ fn install(args: &mut Args) -> anyhow::Result<()> {
 
     if args.interactive {
         if args.server.is_none() {
-            args.server = Some(prompt("OpenEndpoint server URL", Some("http://localhost:5555"))?);
+            args.server = Some(prompt("OpenEndpoint server URL (https:// or http://)", Some("https://endpoint.yourdomain.com"))?);
         }
         if args.key.is_none() {
             args.key = Some(prompt("Enrollment key", None)?);
@@ -222,6 +225,10 @@ fn install(args: &mut Args) -> anyhow::Result<()> {
     if let Some(tags) = args.tags.as_ref().filter(|s| !s.trim().is_empty()) {
         enroll.push("--tags".into());
         enroll.push(tags.trim().to_string());
+    }
+    if let Some(ca) = args.ca_cert.as_ref().filter(|s| !s.trim().is_empty()) {
+        enroll.push("--ca-cert".into());
+        enroll.push(ca.trim().to_string());
     }
     if args.insecure {
         enroll.push("--insecure".into());

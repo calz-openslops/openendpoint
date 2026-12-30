@@ -1,22 +1,42 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import { api, apiUpload } from '../api'
+import { onLive } from '../live'
 import { toast, copyText } from '../toast'
 import { isAdmin, session } from '../session'
 import { fmtBytes, relative, initials } from '../utils'
-import type { AgentVersion, User } from '../types'
+import type { Agent, AgentVersion, User } from '../types'
 
-const tab = ref<'general' | 'monitoring' | 'alerts' | 'updates' | 'deployment' | 'users' | 'account'>(
-  isAdmin() ? 'general' : 'account',
-)
+const route = useRoute()
+const initialTab = (() => {
+  const q = String(route.query.tab || '')
+  if (isAdmin() && ['general', 'monitoring', 'alerts', 'updates', 'deployment', 'users', 'account'].includes(q)) {
+    return q as 'general' | 'monitoring' | 'alerts' | 'updates' | 'deployment' | 'users' | 'account'
+  }
+  return isAdmin() ? 'general' : 'account'
+})()
+const tab = ref<'general' | 'monitoring' | 'alerts' | 'updates' | 'deployment' | 'users' | 'account'>(initialTab)
 const admin = computed(() => isAdmin())
 const loading = ref(true)
 const saving = ref(false)
 const testing = ref(false)
+const testingUrl = ref(false)
+const urlTestResult = ref<{ ok: boolean; https?: boolean; latency_ms?: number; version?: string; error?: string } | null>(null)
+const proxyKind = ref<'caddy' | 'nginx' | 'cloudflare'>('caddy')
 const versions = ref<AgentVersion[]>([])
 const loadingVersions = ref(false)
+const syncingGithub = ref(false)
+const pushingBatch = ref(false)
+const showManualUpload = ref(false)
+const fleetAgents = ref<Agent[]>([])
+const loadingFleet = ref(false)
+const updateSearch = ref('')
+const selectedAgentIds = ref<string[]>([])
+let offLive: (() => void) | undefined
+let fleetTimer: number | undefined
 const uploading = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const installOS = ref<'linux' | 'windows'>('linux')
@@ -31,6 +51,9 @@ const userForm = reactive({ username: '', password: '', role: 'normal', disabled
 
 const form = reactive<Record<string, string>>({
   site_name: 'openendpoint',
+  public_url: '',
+  auto_migrate_agents: 'false',
+  agent_auto_update: 'false',
   currency: 'USD',
   electricity_rate: '0.87',
   retention_days: '90',
@@ -60,8 +83,32 @@ const upload = reactive({
   is_latest: true,
 })
 
-const origin = computed(() => window.location.origin)
+const origin = computed(() => (form.public_url || '').trim().replace(/\/+$/, '') || window.location.origin)
+const isHttpsEndpoint = computed(() => origin.value.startsWith('https://'))
 const enrollmentKey = computed(() => form.enrollment_key || '<enrollment-key>')
+
+const proxyDomain = computed(() => {
+  try {
+    const raw = (form.public_url || '').trim()
+    if (raw) return new URL(raw).host
+  } catch {
+    /* ignore */
+  }
+  return 'endpoint.yourdomain.com'
+})
+
+const proxySnippet = computed(() => {
+  const domain = proxyDomain.value
+  if (proxyKind.value === 'caddy') {
+    return `${domain} {\n    reverse_proxy 127.0.0.1:10084\n}`
+  }
+  if (proxyKind.value === 'nginx') {
+    return `server {\n    listen 443 ssl http2;\n    server_name ${domain};\n\n    ssl_certificate     /etc/letsencrypt/live/${domain}/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/${domain}/privkey.pem;\n\n    client_max_body_size 128m;\n\n    location / {\n        proxy_pass http://127.0.0.1:10084;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n    }\n}`
+  }
+  return `# Cloudflare Tunnel (Zero Trust → Tunnels → Public Hostname)\n# Subdomain / Domain: ${domain}\n# Service Type: HTTP\n# Service URL:  localhost:10084`
+})
+
+const repointCommand = computed(() => `openendpoint-agent set-server ${origin.value}`)
 
 const installCommand = computed(() => {
   if (installOS.value === 'windows') {
@@ -69,6 +116,30 @@ const installCommand = computed(() => {
   }
   return `curl -fsSL ${origin.value}/download/install.sh | sudo sh -s -- --server ${origin.value} --key ${enrollmentKey.value}`
 })
+
+async function testPublicUrl() {
+  const url = (form.public_url || '').trim()
+  if (!url) {
+    toast('Enter a public HTTPS URL first (e.g. https://endpoint.yourdomain.com)', 'error')
+    return
+  }
+  testingUrl.value = true
+  urlTestResult.value = null
+  try {
+    const res = await api<{ ok: boolean; https?: boolean; latency_ms?: number; version?: string; error?: string }>(
+      '/settings/public-url/test',
+      { method: 'POST', body: { url } },
+    )
+    urlTestResult.value = res
+    if (res.ok) toast(`Connected over ${res.https ? 'HTTPS' : 'HTTP'} (${res.latency_ms} ms)`)
+    else toast(res.error || 'Connection test failed', 'error')
+  } catch (e: any) {
+    urlTestResult.value = { ok: false, error: e?.message || 'Test failed' }
+    toast(e?.message || 'Test failed', 'error')
+  } finally {
+    testingUrl.value = false
+  }
+}
 
 const enabled = computed(() => form.telegram_enabled === 'true')
 
@@ -138,6 +209,132 @@ async function loadVersions() {
   }
 }
 
+async function loadFleetAgents(quiet = false) {
+  if (!quiet) loadingFleet.value = true
+  try {
+    const data = await api<{ agents: Agent[] }>('/agents')
+    fleetAgents.value = data.agents
+    const liveIds = new Set(data.agents.map((a) => a.id))
+    selectedAgentIds.value = selectedAgentIds.value.filter((id) => liveIds.has(id))
+  } catch {
+    /* ignore */
+  } finally {
+    loadingFleet.value = false
+  }
+}
+
+const latestByPlatform = computed(() => {
+  const map = new Map<string, AgentVersion>()
+  for (const v of versions.value) {
+    if (v.is_latest) map.set(`${v.platform}/${v.arch}`, v)
+  }
+  return map
+})
+
+const latestVersionsList = computed(() => Array.from(latestByPlatform.value.values()))
+
+function targetBuildFor(a: Agent): AgentVersion | undefined {
+  return latestByPlatform.value.get(`${a.platform}/${a.arch}`)
+}
+
+function isOutdated(a: Agent): boolean {
+  const target = targetBuildFor(a)
+  return Boolean(target && target.version !== a.version)
+}
+
+const filteredFleetAgents = computed(() => {
+  const q = updateSearch.value.trim().toLowerCase()
+  return fleetAgents.value.filter((a) => {
+    if (!q) return true
+    return `${a.name} ${a.hostname} ${a.os} ${a.version}`.toLowerCase().includes(q)
+  })
+})
+
+const outdatedCount = computed(() => fleetAgents.value.filter((a) => !a.disabled && isOutdated(a)).length)
+const allFilteredSelected = computed(
+  () =>
+    filteredFleetAgents.value.length > 0 &&
+    filteredFleetAgents.value.every((a) => selectedAgentIds.value.includes(a.id)),
+)
+
+function toggleSelectAllFiltered() {
+  if (allFilteredSelected.value) {
+    selectedAgentIds.value = []
+  } else {
+    selectedAgentIds.value = filteredFleetAgents.value.filter((a) => !a.disabled).map((a) => a.id)
+  }
+}
+
+function toggleSelectAgent(id: string) {
+  if (selectedAgentIds.value.includes(id)) {
+    selectedAgentIds.value = selectedAgentIds.value.filter((x) => x !== id)
+  } else {
+    selectedAgentIds.value = [...selectedAgentIds.value, id]
+  }
+}
+
+async function syncFromGithub() {
+  syncingGithub.value = true
+  try {
+    const res = await api<{ tag: string; synced: string[] }>('/versions/sync-github', { method: 'POST' })
+    toast(`Synced ${res.tag} (${res.synced.join(', ')})`)
+    await Promise.all([loadVersions(), loadFleetAgents(true)])
+  } catch (e: any) {
+    toast(e?.message || 'GitHub sync failed', 'error')
+  } finally {
+    syncingGithub.value = false
+  }
+}
+
+async function pushUpdateBatch(mode: 'selected' | 'outdated' | 'all') {
+  const body =
+    mode === 'selected'
+      ? { agent_ids: selectedAgentIds.value }
+      : mode === 'outdated'
+        ? { all_outdated: true }
+        : { all: true }
+  if (mode === 'all' && !confirm('Push silent agent update/reinstall to ALL enabled devices?')) return
+  pushingBatch.value = true
+  try {
+    const res = await api<{ queued: number; message: string }>('/agents/push-update-batch', {
+      method: 'POST',
+      body,
+    })
+    toast(res.message || `Update queued for ${res.queued} device(s)`)
+    selectedAgentIds.value = []
+    await loadFleetAgents(true)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to queue updates', 'error')
+  } finally {
+    pushingBatch.value = false
+  }
+}
+
+async function pushSingleUpdate(a: Agent) {
+  try {
+    await api(`/agents/${a.id}/push-update`, { method: 'POST' })
+    toast(`Silent update queued for ${a.name}`)
+    await loadFleetAgents(true)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to queue update', 'error')
+  }
+}
+
+async function cancelSingleUpdate(a: Agent) {
+  try {
+    await api(`/agents/${a.id}/push-update`, { method: 'DELETE' })
+    toast(`Cancelled queued update for ${a.name}`)
+    await loadFleetAgents(true)
+  } catch (e: any) {
+    toast(e?.message || 'Cancel failed', 'error')
+  }
+}
+
+async function toggleAutoUpdate(checked: boolean) {
+  form.agent_auto_update = checked ? 'true' : 'false'
+  await save(['agent_auto_update'], checked ? 'Auto-update enabled for outdated devices' : 'Manual push-only update mode enabled')
+}
+
 async function submitUpload() {
   const file = fileInput.value?.files?.[0]
   if (!file) {
@@ -157,6 +354,7 @@ async function submitUpload() {
     toast('Agent build uploaded')
     if (fileInput.value) fileInput.value.value = ''
     upload.notes = ''
+    showManualUpload.value = false
     loadVersions()
   } catch (e: any) {
     toast(e?.message || 'Upload failed', 'error')
@@ -299,10 +497,24 @@ onMounted(() => {
   if (admin.value) {
     load()
     loadVersions()
+    loadFleetAgents()
     loadUsers()
+    offLive = onLive((event) => {
+      if (['agent_seen', 'agent_updated', 'update_status', 'agent_enrolled', 'agent_deleted'].includes(event.type)) {
+        clearTimeout(fleetTimer)
+        fleetTimer = window.setTimeout(() => loadFleetAgents(true), 900)
+      } else if (event.type === 'versions_changed') {
+        loadVersions()
+      }
+    })
   } else {
     loading.value = false
   }
+})
+
+onBeforeUnmount(() => {
+  offLive?.()
+  clearTimeout(fleetTimer)
 })
 </script>
 
@@ -436,29 +648,179 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-else-if="tab === 'updates'" class="grid cols-3">
+      <div v-else-if="tab === 'updates'" class="form-grid" style="gap: 16px">
+        <!-- 1-Click Release & Rollout Header -->
         <div class="card">
-          <div class="card-head"><div><h3 class="card-title">Publish a build</h3><p class="card-sub">Agents download, verify SHA-256 and self-update.</p></div></div>
-          <div class="card-body form-grid">
-            <div class="form-row">
-              <div class="field"><label class="label">Version</label><input v-model="upload.version" class="input" placeholder="0.2.0" /></div>
-              <div class="field"><label class="label">Platform</label><select v-model="upload.platform" class="select"><option value="linux">Linux</option><option value="windows">Windows</option></select></div>
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">One-Click Silent Agent Updates</h3>
+              <p class="card-sub">Push the latest verified build silently to selected devices or your entire fleet. Agents download, verify SHA-256, replace themselves, and restart automatically.</p>
             </div>
-            <div class="field"><label class="label">Architecture</label><input v-model="upload.arch" class="input" placeholder="x86_64" /></div>
-            <div class="field"><label class="label">Notes</label><textarea v-model="upload.notes" class="input" rows="3" placeholder="What changed in this build…"></textarea></div>
-            <div class="field"><label class="label">Agent binary</label><input ref="fileInput" type="file" class="input" /></div>
-            <label class="check"><input v-model="upload.is_latest" type="checkbox" /> Mark as latest for this platform/arch</label>
-            <button class="btn btn-primary" :disabled="uploading" @click="submitUpload"><span v-if="uploading" class="spinner"></span><Icon v-else name="upload" :size="15" /> Upload build</button>
+            <div class="card-actions">
+              <button class="btn" :disabled="syncingGithub" @click="syncFromGithub">
+                <span v-if="syncingGithub" class="spinner"></span>
+                <Icon v-else name="download" :size="15" />
+                {{ syncingGithub ? 'Syncing GitHub…' : 'Sync Latest from GitHub' }}
+              </button>
+              <button class="btn" @click="showManualUpload = true">
+                <Icon name="upload" :size="15" /> Manual Upload
+              </button>
+            </div>
+          </div>
+          <div class="card-body between wrap" style="gap: 12px">
+            <div class="inline wrap" style="gap: 8px">
+              <span class="faint" style="font-size: 12px">Ready on server:</span>
+              <span v-for="v in latestVersionsList" :key="v.id" class="badge badge-good">
+                <Icon :name="v.platform === 'windows' ? 'monitor' : 'servers'" :size="12" />
+                {{ v.platform }}/{{ v.arch }} · v{{ v.version }}
+              </span>
+              <span v-if="!latestVersionsList.length" class="badge badge-warning">No builds synced yet — click Sync Latest from GitHub</span>
+            </div>
+            <label class="check" style="margin: 0">
+              <input
+                type="checkbox"
+                :checked="form.agent_auto_update === 'true'"
+                @change="toggleAutoUpdate(($event.target as HTMLInputElement).checked)"
+              />
+              <span style="font-size: 12.5px">Auto-update outdated devices on check-in</span>
+            </label>
           </div>
         </div>
-        <div class="card span-2 flush">
-          <div class="card-head" style="padding-bottom: 12px"><div><h3 class="card-title">Published builds</h3><p class="card-sub">Newer semver is offered automatically; use Push update to force a reinstall.</p></div><div class="card-actions"><button class="btn btn-sm" @click="loadVersions"><Icon name="refresh" :size="14" /> Refresh</button></div></div>
+
+        <!-- Fleet Devices Update Table (Select 1, Several, or Update All Outdated) -->
+        <div class="card flush">
+          <div class="card-head" style="padding-bottom: 12px">
+            <div class="toolbar" style="width: 100%">
+              <div class="search-box" style="max-width: 280px">
+                <Icon name="search" />
+                <input v-model="updateSearch" class="input" placeholder="Search devices…" />
+              </div>
+
+              <button
+                class="btn btn-primary"
+                :disabled="pushingBatch || outdatedCount === 0"
+                @click="pushUpdateBatch('outdated')"
+              >
+                <span v-if="pushingBatch" class="spinner"></span>
+                <Icon v-else name="upload" :size="14" />
+                Update All Outdated ({{ outdatedCount }})
+              </button>
+
+              <button
+                class="btn"
+                :disabled="pushingBatch || selectedAgentIds.length === 0"
+                @click="pushUpdateBatch('selected')"
+              >
+                Update Selected ({{ selectedAgentIds.length }})
+              </button>
+
+              <button
+                class="btn"
+                :disabled="pushingBatch || !fleetAgents.length"
+                @click="pushUpdateBatch('all')"
+              >
+                Push to All
+              </button>
+
+              <button class="btn btn-sm" style="margin-left: auto" @click="loadFleetAgents(false)">
+                <Icon name="refresh" :size="14" /> Refresh
+              </button>
+            </div>
+          </div>
+
           <div class="table-wrap">
             <table class="data">
-              <thead><tr><th>Version</th><th>Platform</th><th>File</th><th>Size</th><th>Latest</th><th>Uploaded</th><th></th></tr></thead>
+              <thead>
+                <tr>
+                  <th style="width: 38px">
+                    <input type="checkbox" :checked="allFilteredSelected" @change="toggleSelectAllFiltered" />
+                  </th>
+                  <th>Device</th>
+                  <th>Platform</th>
+                  <th>Installed</th>
+                  <th>Latest Build</th>
+                  <th>Update Status</th>
+                  <th class="right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="loadingFleet"><td colspan="7"><div class="empty"><span class="spinner"></span> Loading fleet…</div></td></tr>
+                <tr v-else-if="!filteredFleetAgents.length"><td colspan="7"><div class="empty"><Icon name="servers" /> No devices enrolled yet.</div></td></tr>
+                <tr v-for="a in filteredFleetAgents" :key="a.id">
+                  <td>
+                    <input
+                      type="checkbox"
+                      :disabled="a.disabled"
+                      :checked="selectedAgentIds.includes(a.id)"
+                      @change="toggleSelectAgent(a.id)"
+                    />
+                  </td>
+                  <td>
+                    <div class="inline" style="gap: 8px">
+                      <span class="status-dot" :class="{ online: a.online && !a.disabled }"></span>
+                      <div>
+                        <div class="cell-main">{{ a.name }}</div>
+                        <div class="cell-sub">{{ a.hostname }} · {{ a.online ? 'online' : `offline (${relative(a.last_seen)})` }}</div>
+                      </div>
+                    </div>
+                  </td>
+                  <td><span class="badge badge-neutral">{{ a.platform }} / {{ a.arch }}</span></td>
+                  <td class="mono" style="font-weight: 600">v{{ a.version }}</td>
+                  <td class="mono faint">{{ targetBuildFor(a) ? `v${targetBuildFor(a)!.version}` : '—' }}</td>
+                  <td>
+                    <div class="inline wrap" style="gap: 6px">
+                      <span v-if="a.pending_update" class="badge badge-info">
+                        Updating silently on next check-in…
+                      </span>
+                      <span v-else-if="isOutdated(a)" class="badge badge-warning">
+                        Update available
+                      </span>
+                      <span v-else class="badge badge-good">
+                        Up to date
+                      </span>
+                      <span
+                        v-if="a.update_status && !a.pending_update"
+                        class="faint"
+                        style="font-size: 11px"
+                        :title="a.update_status.message"
+                      >
+                        {{ a.update_status.success ? `✓ v${a.update_status.from_version} → v${a.update_status.to_version}` : `✗ ${a.update_status.message}` }}
+                      </span>
+                    </div>
+                  </td>
+                  <td class="right">
+                    <div class="inline" style="justify-content: flex-end; gap: 6px">
+                      <button v-if="a.pending_update" class="btn btn-sm" @click="cancelSingleUpdate(a)">Cancel</button>
+                      <button
+                        v-else
+                        class="btn btn-sm"
+                        :class="{ 'btn-primary': isOutdated(a) }"
+                        :disabled="a.disabled || !targetBuildFor(a)"
+                        @click="pushSingleUpdate(a)"
+                      >
+                        <Icon name="upload" :size="13" />
+                        {{ isOutdated(a) ? 'Update Now' : 'Reinstall' }}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Compact Stored Builds List -->
+        <div class="card flush">
+          <div class="card-head" style="padding-bottom: 10px">
+            <div><h3 class="card-title">Stored Agent Packages</h3><p class="card-sub">Automatically seeded from server releases or GitHub sync.</p></div>
+            <div class="card-actions"><button class="btn btn-sm" @click="loadVersions"><Icon name="refresh" :size="14" /> Refresh</button></div>
+          </div>
+          <div class="table-wrap">
+            <table class="data">
+              <thead><tr><th>Version</th><th>Platform</th><th>File</th><th>Size</th><th>Status</th><th>Updated</th><th></th></tr></thead>
               <tbody>
                 <tr v-if="loadingVersions"><td colspan="7"><div class="empty"><span class="spinner"></span> Loading…</div></td></tr>
-                <tr v-else-if="!versions.length"><td colspan="7"><div class="empty"><Icon name="upload" /> No agent builds uploaded yet.</div></td></tr>
+                <tr v-else-if="!versions.length"><td colspan="7"><div class="empty"><Icon name="upload" /> No agent packages yet.</div></td></tr>
                 <tr v-for="v in versions" :key="v.id">
                   <td class="mono" style="font-weight: 700">v{{ v.version }}</td>
                   <td><span class="badge badge-neutral">{{ v.platform }} / {{ v.arch }}</span></td>
@@ -466,7 +828,7 @@ onMounted(() => {
                   <td class="num">{{ fmtBytes(v.size) }}</td>
                   <td><span class="badge" :class="v.is_latest ? 'badge-good' : 'badge-neutral'">{{ v.is_latest ? 'latest' : 'archived' }}</span></td>
                   <td class="nowrap faint" style="font-size: 11px">{{ relative(v.created_at) }}</td>
-                  <td><div class="cell-actions"><button class="btn btn-icon btn-sm" title="Copy checksum" @click="copyText(v.sha256)"><Icon name="copy" :size="13" /></button><button class="btn btn-icon btn-sm btn-danger" title="Delete" @click="deleteVersion(v)"><Icon name="trash" :size="13" /></button></div></td>
+                  <td><div class="cell-actions"><button class="btn btn-icon btn-sm" title="Copy SHA-256" @click="copyText(v.sha256)"><Icon name="copy" :size="13" /></button><button class="btn btn-icon btn-sm btn-danger" title="Delete" @click="deleteVersion(v)"><Icon name="trash" :size="13" /></button></div></td>
                 </tr>
               </tbody>
             </table>
@@ -474,43 +836,138 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-else-if="tab === 'deployment'" class="grid cols-3">
-        <div class="card span-2">
-          <div class="card-head"><div><h3 class="card-title">Enroll a new agent</h3><p class="card-sub">The one-time enrollment key authorizes a machine to join the fleet.</p></div></div>
-          <div class="card-body">
-            <div class="field mb">
-              <label class="label">Enrollment key</label>
-              <div class="inline">
-                <input class="input mono" :value="form.enrollment_key" readonly />
-                <button class="btn btn-icon" title="Copy key" @click="copyText(form.enrollment_key)"><Icon name="copy" :size="15" /></button>
-                <button class="btn" @click="rotateKey"><Icon name="refresh" :size="15" /> Rotate</button>
+      <div v-else-if="tab === 'deployment'" class="form-grid" style="gap: 16px">
+        <!-- HTTPS Endpoint Pointing & Reverse Proxy Card -->
+        <div class="grid cols-3">
+          <div class="card span-2">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">HTTPS Public Endpoint Pointing</h3>
+                <p class="card-sub">Point agents to your HTTPS reverse-proxy subdomain (Caddy, Nginx, or Cloudflare Tunnel) so devices connect securely from anywhere on the internet.</p>
+              </div>
+              <div class="card-actions">
+                <span class="badge" :class="isHttpsEndpoint ? 'badge-good' : 'badge-warning'">
+                  <Icon :name="isHttpsEndpoint ? 'lock' : 'alert'" :size="12" />
+                  {{ isHttpsEndpoint ? 'HTTPS · Internet-ready' : 'HTTP · Local LAN' }}
+                </span>
               </div>
             </div>
-            <div class="range-pills mb">
-              <button class="range-pill" :class="{ active: installOS === 'linux' }" @click="installOS = 'linux'">Linux</button>
-              <button class="range-pill" :class="{ active: installOS === 'windows' }" @click="installOS = 'windows'">Windows</button>
+            <div class="card-body form-grid">
+              <div class="field">
+                <label class="label">Public Endpoint URL</label>
+                <div class="inline">
+                  <input
+                    v-model="form.public_url"
+                    class="input mono"
+                    placeholder="https://endpoint.yourdomain.com"
+                    @input="urlTestResult = null"
+                  />
+                  <button class="btn" :disabled="testingUrl || !form.public_url.trim()" @click="testPublicUrl">
+                    <span v-if="testingUrl" class="spinner"></span>
+                    <Icon v-else name="activity" :size="14" />
+                    Test HTTPS
+                  </button>
+                  <button
+                    class="btn btn-primary"
+                    :disabled="saving"
+                    @click="save(['public_url', 'auto_migrate_agents'], 'Public endpoint URL saved')"
+                  >
+                    Save
+                  </button>
+                </div>
+                <div class="faint" style="font-size: 11.5px; margin-top: 4px">
+                  Leave empty to use the browser's current URL (<code>{{ origin }}</code>). When set, all install scripts and deploy commands use this URL automatically.
+                </div>
+              </div>
+
+              <div v-if="urlTestResult" class="mini-stat" :style="{ borderColor: urlTestResult.ok ? 'var(--good)' : 'var(--crit)' }">
+                <div v-if="urlTestResult.ok" style="color: var(--good); font-weight: 600; font-size: 12.5px">
+                  ✓ Reachable over {{ urlTestResult.https ? 'HTTPS (valid TLS)' : 'HTTP' }} · {{ urlTestResult.latency_ms }} ms · openendpoint v{{ urlTestResult.version }}
+                </div>
+                <div v-else style="color: var(--crit); font-size: 12.5px">
+                  ✗ {{ urlTestResult.error }}
+                </div>
+              </div>
+
+              <label class="check" style="margin-top: 2px">
+                <input
+                  type="checkbox"
+                  :checked="form.auto_migrate_agents === 'true'"
+                  @change="form.auto_migrate_agents = ($event.target as HTMLInputElement).checked ? 'true' : 'false'"
+                />
+                <span>
+                  <strong>Auto-point existing online agents</strong> to this URL
+                  <span class="faint">(each agent verifies <code>/api/health</code> over HTTPS first before switching, so no machine is ever stranded)</span>
+                </span>
+              </label>
+
+              <div v-if="form.public_url.trim()" class="field" style="margin-top: 2px">
+                <label class="label">Or repoint an existing machine manually</label>
+                <div class="code-block">{{ repointCommand }}<button class="copy-btn" @click="copyText(repointCommand)"><Icon name="copy" :size="14" /></button></div>
+              </div>
             </div>
-            <div class="code-block">{{ installCommand }}<button class="copy-btn" @click="copyText(installCommand)"><Icon name="copy" :size="14" /></button></div>
-            <div class="grid cols-2 mt">
-              <div class="mini-stat"><div class="k">Linux installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.sh</div></div>
-              <div class="mini-stat"><div class="k">Windows installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.exe</div></div>
-              <div class="mini-stat"><div class="k">Debian package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.deb</div></div>
-              <div class="mini-stat"><div class="k">RPM package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.rpm</div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">Reverse proxy setup</h3>
+                <p class="card-sub">Ready-to-paste HTTPS config</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="range-pills mb">
+                <button class="range-pill" :class="{ active: proxyKind === 'caddy' }" @click="proxyKind = 'caddy'">Caddy</button>
+                <button class="range-pill" :class="{ active: proxyKind === 'nginx' }" @click="proxyKind = 'nginx'">Nginx</button>
+                <button class="range-pill" :class="{ active: proxyKind === 'cloudflare' }" @click="proxyKind = 'cloudflare'">Cloudflare</button>
+              </div>
+              <div class="code-block" style="font-size: 11px">{{ proxySnippet }}<button class="copy-btn" @click="copyText(proxySnippet)"><Icon name="copy" :size="13" /></button></div>
+              <p class="auth-note mt" style="margin-bottom: 0">
+                <template v-if="proxyKind === 'caddy'">Caddy provisions automatic Let's Encrypt HTTPS certificates and forwards WebSockets and client IP headers out of the box.</template>
+                <template v-else-if="proxyKind === 'nginx'">Ensure <code>X-Forwarded-Proto</code> and <code>X-Forwarded-For</code> are passed so real client IPs and WebSockets work.</template>
+                <template v-else>No open ports required. Cloudflare automatically terminates HTTPS and passes real client IPs via <code>CF-Connecting-IP</code>.</template>
+              </p>
             </div>
           </div>
         </div>
-        <div class="card">
-          <div class="card-head"><div><h3 class="card-title">Fleet operations</h3><p class="card-sub">Zero-reinstall updates</p></div></div>
-          <div class="card-body">
-            <ol style="padding-left: 18px; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.9">
-              <li>Upload a new agent binary under <strong>Agent updates</strong>.</li>
-              <li>Mark it latest — agents pick it up on the next check-in.</li>
-              <li>Use <strong>Push update</strong> on an agent to force it immediately.</li>
-              <li>Agents verify SHA-256, switch the binary and restart themselves.</li>
-              <li>The update result is reported back and shown in the audit log.</li>
-            </ol>
-            <div class="divider"></div>
-            <p class="auth-note">Rotation invalidates the old enrollment key for <em>new</em> machines only. Existing agent keys are unaffected.</p>
+
+        <div class="grid cols-3">
+          <div class="card span-2">
+            <div class="card-head"><div><h3 class="card-title">Enroll a new agent</h3><p class="card-sub">The one-time enrollment key authorizes a machine to join the fleet at <code>{{ origin }}</code>.</p></div></div>
+            <div class="card-body">
+              <div class="field mb">
+                <label class="label">Enrollment key</label>
+                <div class="inline">
+                  <input class="input mono" :value="form.enrollment_key" readonly />
+                  <button class="btn btn-icon" title="Copy key" @click="copyText(form.enrollment_key)"><Icon name="copy" :size="15" /></button>
+                  <button class="btn" @click="rotateKey"><Icon name="refresh" :size="15" /> Rotate</button>
+                </div>
+              </div>
+              <div class="range-pills mb">
+                <button class="range-pill" :class="{ active: installOS === 'linux' }" @click="installOS = 'linux'">Linux</button>
+                <button class="range-pill" :class="{ active: installOS === 'windows' }" @click="installOS = 'windows'">Windows</button>
+              </div>
+              <div class="code-block">{{ installCommand }}<button class="copy-btn" @click="copyText(installCommand)"><Icon name="copy" :size="14" /></button></div>
+              <div class="grid cols-2 mt">
+                <div class="mini-stat"><div class="k">Linux installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.sh</div></div>
+                <div class="mini-stat"><div class="k">Windows installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.exe</div></div>
+                <div class="mini-stat"><div class="k">Debian package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.deb</div></div>
+                <div class="mini-stat"><div class="k">PowerShell script</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.ps1</div></div>
+              </div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h3 class="card-title">Fleet operations</h3><p class="card-sub">Zero-reinstall updates</p></div></div>
+            <div class="card-body">
+              <ol style="padding-left: 18px; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.9">
+                <li>Point your subdomain to port <code>10084</code> via Caddy/Nginx.</li>
+                <li>Save &amp; test the HTTPS URL above.</li>
+                <li>Agents verify TLS via built-in Mozilla root CAs (or <code>--ca-cert</code>).</li>
+                <li>Use <strong>Push update</strong> on any agent to upgrade over HTTPS.</li>
+              </ol>
+              <div class="divider"></div>
+              <p class="auth-note">Rotation invalidates the old enrollment key for <em>new</em> machines only. Existing agent keys are unaffected.</p>
+            </div>
           </div>
         </div>
       </div>
@@ -630,6 +1087,26 @@ onMounted(() => {
       <template #footer>
         <button class="btn" @click="showUser = false">Cancel</button>
         <button class="btn btn-primary" :disabled="savingUser" @click="saveUser">{{ savingUser ? 'Saving…' : editingUser ? 'Save user' : 'Create user' }}</button>
+      </template>
+    </Modal>
+
+    <Modal :open="showManualUpload" title="Manual Agent Binary Upload" subtitle="Optional: upload a custom internal agent build instead of syncing from GitHub Releases." width="480px" @close="showManualUpload = false">
+      <div class="form-grid">
+        <div class="form-row">
+          <div class="field"><label class="label">Version</label><input v-model="upload.version" class="input" placeholder="0.4.2" /></div>
+          <div class="field"><label class="label">Platform</label><select v-model="upload.platform" class="select"><option value="linux">Linux</option><option value="windows">Windows</option></select></div>
+        </div>
+        <div class="field"><label class="label">Architecture</label><input v-model="upload.arch" class="input" placeholder="x86_64" /></div>
+        <div class="field"><label class="label">Notes</label><textarea v-model="upload.notes" class="input" rows="2" placeholder="Optional release notes…"></textarea></div>
+        <div class="field"><label class="label">Agent binary</label><input ref="fileInput" type="file" class="input" /></div>
+        <label class="check"><input v-model="upload.is_latest" type="checkbox" /> Mark as latest for this platform/arch</label>
+      </div>
+      <template #footer>
+        <button class="btn" @click="showManualUpload = false">Cancel</button>
+        <button class="btn btn-primary" :disabled="uploading" @click="submitUpload">
+          <span v-if="uploading" class="spinner"></span>
+          <Icon v-else name="upload" :size="15" /> Upload Build
+        </button>
       </template>
     </Modal>
   </div>

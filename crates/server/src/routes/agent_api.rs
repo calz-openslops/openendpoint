@@ -4,7 +4,7 @@ use crate::error::{ApiResult, AppError};
 use crate::routes::agents::{audit, AgentRow};
 use crate::state::{agent_config, get_setting, SharedState};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
@@ -15,11 +15,58 @@ use openendpoint_common::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+
+/// Extract the agent's real IP and transport protocol behind reverse proxies (Caddy / Nginx / Cloudflare).
+fn extract_client_network(headers: &HeaderMap, peer: SocketAddr) -> (String, String) {
+    let ip = headers
+        .get("cf-connecting-ip")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| peer.ip().to_string());
+
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "https" || s == "http")
+        .or_else(|| {
+            headers
+                .get("cf-visitor")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    if v.contains("https") {
+                        Some("https".to_string())
+                    } else {
+                        None
+                    }
+                })
+        })
+        .unwrap_or_else(|| "http".to_string());
+
+    (ip, proto)
+}
 
 pub async fn enroll(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<EnrollRequest>,
 ) -> Result<Json<EnrollResponse>, AppError> {
+    let (client_ip, connected_via) = extract_client_network(&headers, peer);
     let expected = get_setting(&state, "enrollment_key")
         .await?
         .unwrap_or_default();
@@ -38,19 +85,90 @@ pub async fn enroll(
     };
     let now = openendpoint_common::now_ms();
     let tags = json!(body.tags);
+    let incoming_hw_id = body
+        .hardware_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let incoming_serial = body
+        .serial_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let incoming_macs: Vec<String> = body
+        .mac_addresses
+        .iter()
+        .map(|m| m.trim().to_ascii_uppercase())
+        .filter(|m| !m.is_empty() && m != "00:00:00:00:00:00")
+        .collect();
 
-    let existing: Option<(String, String)> =
-        sqlx::query_as("SELECT id, agent_key_hash FROM agents WHERE hostname = $1 LIMIT 1")
-            .bind(hostname)
-            .fetch_optional(&state.db)
-            .await?;
-
-    let agent_id = if let Some((id, old_hash)) = existing {
-        sqlx::query(
-            "UPDATE agents SET name = $1, os = $2, platform = $3, arch = $4, version = $5,
-             agent_key_hash = $6, tags = $7, last_seen = $8, disabled = FALSE WHERE id = $9",
+    // 3-tier deduplication:
+    // 1) Exact stable hardware_id (survives Windows/Linux wipe, agent reinstall, and hostname rename)
+    let mut existing: Option<(String, String, String, String)> = if !incoming_hw_id.is_empty() {
+        sqlx::query_as(
+            "SELECT id, agent_key_hash, name, hostname FROM agents WHERE hardware_id = $1 LIMIT 1",
         )
-        .bind(&name)
+        .bind(incoming_hw_id)
+        .fetch_optional(&state.db)
+        .await?
+    } else {
+        None
+    };
+
+    // 2) Physical MAC overlap against legacy agents that don't have a hardware_id yet
+    if existing.is_none() && !incoming_macs.is_empty() {
+        let candidates: Vec<(String, String, String, String, Value)> = sqlx::query_as(
+            "SELECT id, agent_key_hash, name, hostname, mac_addresses
+             FROM agents
+             WHERE hardware_id = '' AND mac_addresses <> '[]'::jsonb",
+        )
+        .fetch_all(&state.db)
+        .await?;
+        for (cid, chash, cname, chost, cmacs) in candidates {
+            let stored_text = cmacs.to_string().to_ascii_uppercase();
+            if incoming_macs.iter().any(|m| stored_text.contains(m)) {
+                existing = Some((cid, chash, cname, chost));
+                break;
+            }
+        }
+    }
+
+    // 3) Legacy hostname fallback (never clobbers a different physical machine that already has a hardware_id)
+    if existing.is_none() {
+        existing = sqlx::query_as(
+            "SELECT id, agent_key_hash, name, hostname
+             FROM agents
+             WHERE LOWER(hostname) = LOWER($1)
+               AND (hardware_id = '' OR $2 = '')
+             LIMIT 1",
+        )
+        .bind(hostname)
+        .bind(incoming_hw_id)
+        .fetch_optional(&state.db)
+        .await?;
+    }
+
+    let agent_id = if let Some((id, old_hash, old_name, old_host)) = existing {
+        // Keep admin-assigned custom display name unless caller supplied an explicit name or old name matched old hostname
+        let next_name = if !body.name.trim().is_empty() {
+            body.name.trim().to_string()
+        } else if old_name.is_empty() || old_name.eq_ignore_ascii_case(&old_host) {
+            hostname.to_string()
+        } else {
+            old_name
+        };
+        sqlx::query(
+            "UPDATE agents SET name = $1, hostname = $2, os = $3, platform = $4, arch = $5, version = $6,
+             agent_key_hash = $7, tags = $8, last_seen = $9, disabled = FALSE,
+             last_ip = $10, connected_via = $11,
+             hardware_id = COALESCE(NULLIF($12, ''), hardware_id),
+             serial_number = COALESCE(NULLIF($13, ''), serial_number)
+             WHERE id = $14",
+        )
+        .bind(&next_name)
+        .bind(hostname)
         .bind(&body.os)
         .bind(&body.platform)
         .bind(&body.arch)
@@ -58,16 +176,21 @@ pub async fn enroll(
         .bind(&hash)
         .bind(&tags)
         .bind(now)
+        .bind(&client_ip)
+        .bind(&connected_via)
+        .bind(incoming_hw_id)
+        .bind(incoming_serial)
         .bind(&id)
         .execute(&state.db)
         .await?;
         state.cache.del(&format!("oe:agent_auth:{old_hash}")).await;
+        tracing::info!(agent_id = %id, %hostname, hw_id = incoming_hw_id, "re-enrolled existing hardware device without duplicating");
         id
     } else {
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO agents (id, name, hostname, os, platform, arch, version, agent_key_hash, tags, last_seen, enrolled_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "INSERT INTO agents (id, name, hostname, os, platform, arch, version, agent_key_hash, tags, last_seen, enrolled_at, last_ip, connected_via, hardware_id, serial_number)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(&id)
         .bind(&name)
@@ -80,6 +203,10 @@ pub async fn enroll(
         .bind(&tags)
         .bind(now)
         .bind(now)
+        .bind(&client_ip)
+        .bind(&connected_via)
+        .bind(incoming_hw_id)
+        .bind(incoming_serial)
         .execute(&state.db)
         .await?;
         id
@@ -112,10 +239,12 @@ pub async fn agent_get_config(
 
 pub async fn ingest(
     State(state): State<SharedState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<IngestRequest>,
 ) -> Result<Json<IngestResponse>, AppError> {
     let agent = authenticate_agent(&state, &headers).await?;
+    let (client_ip, connected_via) = extract_client_network(&headers, peer);
     let now = openendpoint_common::now_ms();
 
     let mut samples = body.backlog.clone();
@@ -309,6 +438,8 @@ pub async fn ingest(
         .execute(&state.db)
         .await?;
         let _ = crate::routes::inventory::apply_rules_for_agent(&state, &agent.id, false).await;
+        let _ = crate::routes::hw_history::sync_agent_hardware_parts(&state, &agent.id, true, now)
+            .await;
     }
 
     // Backfill gpu_model from metric telemetry extra.gpu_name so existing v0.4.0 agents populate GPU automatically
@@ -321,13 +452,24 @@ pub async fn ingest(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let _ = sqlx::query(
-            "UPDATE agents SET gpu_model = $1 WHERE id = $2 AND gpu_model = ''",
+        let res = sqlx::query(
+            "UPDATE agents SET gpu_model = $1 WHERE id = $2 AND gpu_model <> $1",
         )
         .bind(gpu_name)
         .bind(&agent.id)
         .execute(&state.db)
         .await;
+        if let Ok(r) = res {
+            if r.rows_affected() > 0 {
+                let _ = crate::routes::hw_history::sync_agent_hardware_parts(
+                    &state,
+                    &agent.id,
+                    false,
+                    now,
+                )
+                .await;
+            }
+        }
     }
 
     if let Some(status) = body.update_status.as_ref() {
@@ -335,26 +477,123 @@ pub async fn ingest(
     }
 
     if !body.agent_version.is_empty() {
-        sqlx::query("UPDATE agents SET last_seen = $1, version = $2 WHERE id = $3")
-            .bind(now)
-            .bind(&body.agent_version)
-            .bind(&agent.id)
-            .execute(&state.db)
-            .await?;
+        sqlx::query(
+            "UPDATE agents SET last_seen = $1, version = $2, last_ip = $3, connected_via = $4 WHERE id = $5",
+        )
+        .bind(now)
+        .bind(&body.agent_version)
+        .bind(&client_ip)
+        .bind(&connected_via)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await?;
     } else {
-        sqlx::query("UPDATE agents SET last_seen = $1 WHERE id = $2")
-            .bind(now)
+        sqlx::query(
+            "UPDATE agents SET last_seen = $1, last_ip = $2, connected_via = $3 WHERE id = $4",
+        )
+        .bind(now)
+        .bind(&client_ip)
+        .bind(&connected_via)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await?;
+    }
+
+    // Sync renamed OS hostname live (and update display name if it matched the old hostname)
+    let incoming_host = body.hostname.trim();
+    if !incoming_host.is_empty()
+        && incoming_host != "unknown-host"
+        && incoming_host != agent.hostname
+    {
+        let next_name = if agent.name.is_empty()
+            || agent.name.eq_ignore_ascii_case(&agent.hostname)
+        {
+            incoming_host.to_string()
+        } else {
+            agent.name.clone()
+        };
+        if let Err(e) = sqlx::query("UPDATE agents SET hostname = $1, name = $2 WHERE id = $3")
+            .bind(incoming_host)
+            .bind(&next_name)
             .bind(&agent.id)
             .execute(&state.db)
-            .await?;
+            .await
+        {
+            tracing::warn!(error = %e, "failed to sync renamed hostname");
+        } else {
+            state
+                .cache
+                .del(&format!("oe:agent_auth:{}", agent.agent_key_hash))
+                .await;
+            let _ = crate::routes::inventory::apply_rules_for_agent(&state, &agent.id, false).await;
+            state.broadcast(json!({
+                "type": "agent_updated",
+                "agent_id": agent.id,
+                "hostname": incoming_host,
+                "name": next_name,
+            }));
+            tracing::info!(
+                agent_id = %agent.id,
+                from = %agent.hostname,
+                to = %incoming_host,
+                "synced renamed endpoint hostname"
+            );
+        }
+    }
+
+    // Backfill stable hardware_id and serial_number for existing upgraded agents
+    if let Some(hw_id) = body
+        .hardware_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = sqlx::query(
+            "UPDATE agents
+             SET hardware_id = $1
+             WHERE id = $2
+               AND hardware_id = ''
+               AND NOT EXISTS (SELECT 1 FROM agents WHERE hardware_id = $1 AND id <> $2)",
+        )
+        .bind(hw_id)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await;
+    }
+    if let Some(sn) = body
+        .serial_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = sqlx::query(
+            "UPDATE agents SET serial_number = $1 WHERE id = $2 AND serial_number <> $1",
+        )
+        .bind(sn)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await;
     }
     state.broadcast(json!({
         "type": "agent_seen",
         "agent_id": agent.id,
         "agent_name": agent.name,
         "last_seen": now,
+        "last_ip": client_ip,
+        "connected_via": connected_via,
         "version": body.agent_version,
     }));
+
+    // Update GPS / free IP geolocation & alert immediately if device is flagged Missing
+    crate::routes::map::process_ingest_location(
+        &state,
+        &agent,
+        body.location.as_ref(),
+        &client_ip,
+        &connected_via,
+        now,
+    )
+    .await;
 
     let version_row: Option<(String, String, String, i64, String)> = sqlx::query_as(
         "SELECT version, sha256, filename, size, notes FROM agent_versions
@@ -370,10 +609,12 @@ pub async fn ingest(
     } else {
         body.agent_version.clone()
     };
+    let auto_update = crate::state::get_bool(&state, "agent_auto_update", false).await;
     let update = version_row.and_then(|(version, sha256, filename, size, notes)| {
         let newer = semver::Version::parse(version.trim_start_matches('v')).ok()
             > semver::Version::parse(current_version.trim_start_matches('v')).ok();
-        if !newer && !agent.pending_update {
+        let should_push = agent.pending_update || (auto_update && newer);
+        if !should_push {
             return None;
         }
         Some(UpdateInfo {

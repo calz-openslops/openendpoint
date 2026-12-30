@@ -15,7 +15,7 @@ import { theme } from '../theme'
 import {
   fmtPct, fmtW, fmtTemp, fmtDateTime, relative, fmtBytes, fmtBps, fmtDuration,
 } from '../utils'
-import type { Agent, Alert, LogEntry, MetricPoint } from '../types'
+import type { Agent, Alert, HardwareHistoryItem, HardwarePart, LogEntry, MetricPoint } from '../types'
 
 const route = useRoute()
 const router = useRouter()
@@ -24,8 +24,21 @@ const agent = ref<Agent | null>(null)
 const points = ref<MetricPoint[]>([])
 const logs = ref<LogEntry[]>([])
 const alerts = ref<Alert[]>([])
+const hwActive = ref<HardwarePart[]>([])
+const hwPending = ref<HardwarePart[]>([])
+const hwHistory = ref<HardwareHistoryItem[]>([])
+const loadingHw = ref(false)
+const editingNoteId = ref<number | null>(null)
+const noteDraft = ref('')
 const hours = ref(24)
-const tab = ref<'telemetry' | 'logs' | 'alerts'>('telemetry')
+const initialTab = (() => {
+  const q = String(route.query.tab || '')
+  if (['telemetry', 'history', 'logs', 'alerts'].includes(q)) {
+    return q as 'telemetry' | 'history' | 'logs' | 'alerts'
+  }
+  return 'telemetry'
+})()
+const tab = ref<'telemetry' | 'history' | 'logs' | 'alerts'>(initialTab)
 const loading = ref(true)
 const loadingLogs = ref(false)
 const error = ref('')
@@ -83,11 +96,75 @@ async function loadAlerts() {
   }
 }
 
+async function loadHardwareHistory() {
+  loadingHw.value = true
+  try {
+    const res = await api<{
+      active_parts: HardwarePart[]
+      pending_changes: HardwarePart[]
+      history: HardwareHistoryItem[]
+    }>(`/agents/${id.value}/hardware-history`)
+    hwActive.value = res.active_parts || []
+    hwPending.value = res.pending_changes || []
+    hwHistory.value = res.history || []
+  } catch {
+    /* ignore */
+  } finally {
+    loadingHw.value = false
+  }
+}
+
+async function confirmPendingHw(part: HardwarePart) {
+  if (!confirm(`Archive "${part.part_label}" to permanent hardware history now?`)) return
+  try {
+    await api(`/agents/${id.value}/hardware-history/pending/${part.id}/confirm`, { method: 'POST' })
+    toast('Archived to hardware history')
+    await loadHardwareHistory()
+  } catch (e: any) {
+    toast(e?.message || 'Archive failed', 'error')
+  }
+}
+
+function startNoteEdit(item: HardwareHistoryItem) {
+  editingNoteId.value = item.id
+  noteDraft.value = item.note || ''
+}
+
+async function saveHistoryNote(item: HardwareHistoryItem) {
+  try {
+    await api(`/agents/${id.value}/hardware-history/${item.id}`, {
+      method: 'PATCH',
+      body: { note: noteDraft.value },
+    })
+    item.note = noteDraft.value.trim()
+    editingNoteId.value = null
+    toast('Note saved')
+  } catch (e: any) {
+    toast(e?.message || 'Failed to save note', 'error')
+  }
+}
+
+function partTypeLabel(pt: string): string {
+  if (pt === 'monitor') return 'Monitor'
+  if (pt === 'cpu') return 'CPU'
+  if (pt === 'gpu') return 'GPU'
+  if (pt === 'ram') return 'RAM'
+  if (pt === 'storage') return 'Storage'
+  return pt
+}
+
+function hoursRemaining(missingSince: number | null): string {
+  if (!missingSince) return '24h'
+  const leftMs = Math.max(0, 24 * 3600 * 1000 - (Date.now() - missingSince))
+  const hrs = Math.ceil(leftMs / 3600_000)
+  return hrs <= 1 ? '< 1h' : `${hrs}h`
+}
+
 async function loadAll() {
   loading.value = true
   error.value = ''
   await loadAgent()
-  if (!error.value) await Promise.all([loadMetrics(), loadLogs(), loadAlerts()])
+  if (!error.value) await Promise.all([loadMetrics(), loadLogs(), loadAlerts(), loadHardwareHistory()])
   loading.value = false
 }
 
@@ -246,12 +323,17 @@ async function removeAgent() {
 watch(tab, (value) => {
   if (value === 'logs' && !logs.value.length) loadLogs()
   if (value === 'alerts' && !alerts.value.length) loadAlerts()
+  if (value === 'history') loadHardwareHistory()
 })
 
 onMounted(() => {
   loadAll()
   offLive = onLive((event) => {
-    if (event.agent_id === id.value || event.type === 'alert_updated') scheduleReload()
+    if (event.type === 'hardware_history_updated' && event.agent_id === id.value) {
+      loadHardwareHistory()
+    } else if (event.agent_id === id.value || event.type === 'alert_updated') {
+      scheduleReload()
+    }
   })
 })
 
@@ -271,6 +353,8 @@ onBeforeUnmount(() => {
         <h1 class="page-title">{{ agent?.name || 'Endpoint' }}</h1>
         <p class="page-sub">
           {{ agent?.hostname }} · {{ agent?.os }} / {{ agent?.arch }} · v{{ agent?.version }}
+          <span v-if="agent?.hardware_id" class="mono faint"> · ID {{ agent.hardware_id }}</span>
+          <span v-if="agent?.serial_number" class="mono faint"> · S/N {{ agent.serial_number }}</span>
           <span v-if="agent" class="faint"> · enrolled {{ fmtDateTime(agent.enrolled_at) }}</span>
         </p>
       </div>
@@ -309,6 +393,10 @@ onBeforeUnmount(() => {
 
       <div class="tabs">
         <button class="tab" :class="{ active: tab === 'telemetry' }" @click="tab = 'telemetry'">Tool 1 · Hardware Telemetry</button>
+        <button class="tab" :class="{ active: tab === 'history' }" @click="tab = 'history'">
+          Hardware History
+          <span class="faint">({{ hwHistory.length }}<template v-if="hwPending.length"> · {{ hwPending.length }} pending</template>)</span>
+        </button>
         <button class="tab" :class="{ active: tab === 'logs' }" @click="tab = 'logs'">Tool 2 · Logs <span class="faint">({{ agent.stats?.logs || 0 }})</span></button>
         <button class="tab" :class="{ active: tab === 'alerts' }" @click="tab = 'alerts'">Tool 5 · Alerts <span class="faint">({{ agent.stats?.open_alerts || 0 }})</span></button>
       </div>
@@ -338,6 +426,153 @@ onBeforeUnmount(() => {
           <div class="card-head"><div><h3 class="card-title">Frame rate</h3><p class="card-sub">Average FPS from overlay telemetry</p></div></div>
           <div class="card-body">
             <EndpointChart :option="fpsOption" height="240px" />
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="tab === 'history'" class="form-grid" style="gap: 16px">
+        <!-- Pending Changes (< 24h confirmation window) -->
+        <div v-if="hwPending.length" class="card flush" style="border-color: var(--warn)">
+          <div class="card-head" style="padding-bottom: 12px">
+            <div>
+              <h3 class="card-title">Pending Hardware Changes (24h confirmation window)</h3>
+              <p class="card-sub">Parts disconnected or swapped less than 24 hours ago. If reconnected within 24h, they return to active automatically.</p>
+            </div>
+            <div class="card-actions">
+              <span class="badge badge-warning">{{ hwPending.length }} pending</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data">
+              <thead>
+                <tr>
+                  <th>Part</th>
+                  <th>Model / Name</th>
+                  <th>Missing since</th>
+                  <th>Auto-archives in</th>
+                  <th v-if="operator"></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="p in hwPending" :key="p.id">
+                  <td><span class="badge badge-warning">{{ partTypeLabel(p.part_type) }}</span></td>
+                  <td class="cell-main">{{ p.part_label }}</td>
+                  <td class="faint nowrap">{{ p.missing_since ? `${relative(p.missing_since)} (${fmtDateTime(p.missing_since)})` : '—' }}</td>
+                  <td class="mono">{{ hoursRemaining(p.missing_since) }}</td>
+                  <td v-if="operator" class="right">
+                    <button class="btn btn-sm" @click="confirmPendingHw(p)">Archive Now</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Confirmed Spare-Part / Replacement History -->
+        <div class="card flush">
+          <div class="card-head" style="padding-bottom: 12px">
+            <div>
+              <h3 class="card-title">Monitor &amp; Hardware Replacement History</h3>
+              <p class="card-sub">Permanent record of monitors and hardware parts replaced, upgraded, or removed for 24+ hours.</p>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-sm" @click="loadHardwareHistory"><Icon name="refresh" :size="14" /> Refresh</button>
+            </div>
+          </div>
+          <div v-if="loadingHw" class="empty"><span class="spinner"></span> Loading hardware history…</div>
+          <div v-else-if="!hwHistory.length" class="empty" style="padding: 28px">
+            <Icon name="box" />
+            <div style="font-weight: 600; color: var(--text)">No hardware replacements recorded yet</div>
+            <div class="faint" style="font-size: 12px; max-width: 480px; margin-top: 4px">
+              Whenever a monitor, CPU, GPU, RAM, or storage drive is replaced or removed for 24 hours, the old part is archived here automatically.
+            </div>
+          </div>
+          <div v-else class="table-wrap">
+            <table class="data">
+              <thead>
+                <tr>
+                  <th>Part</th>
+                  <th>Change</th>
+                  <th>Previous Part</th>
+                  <th>New Part</th>
+                  <th>Last Seen / Archived</th>
+                  <th>IT Note</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="h in hwHistory" :key="h.id">
+                  <td><span class="badge badge-info">{{ partTypeLabel(h.part_type) }}</span></td>
+                  <td>
+                    <span
+                      class="badge"
+                      :class="h.change_type === 'removed' ? 'badge-warning' : 'badge-good'"
+                      style="text-transform: capitalize"
+                    >
+                      {{ h.change_type }}
+                    </span>
+                  </td>
+                  <td class="cell-main">{{ h.old_label || '—' }}</td>
+                  <td>{{ h.new_label || '—' }}</td>
+                  <td class="faint nowrap" style="font-size: 11.5px">
+                    <div>Gone: {{ h.last_seen_at ? fmtDateTime(h.last_seen_at) : '—' }}</div>
+                    <div>Logged: {{ fmtDateTime(h.recorded_at) }}</div>
+                  </td>
+                  <td style="min-width: 190px">
+                    <div v-if="editingNoteId === h.id" class="inline" style="gap: 4px">
+                      <input
+                        v-model="noteDraft"
+                        class="input"
+                        style="height: 28px; font-size: 12px"
+                        placeholder="e.g. Broken screen, warranty swap"
+                        @keydown.enter="saveHistoryNote(h)"
+                        @keydown.esc="editingNoteId = null"
+                      />
+                      <button class="btn btn-sm btn-primary" @click="saveHistoryNote(h)">Save</button>
+                    </div>
+                    <div v-else class="between" style="gap: 6px">
+                      <span :class="h.note ? '' : 'faint'" style="font-size: 12px">{{ h.note || '—' }}</span>
+                      <button v-if="operator" class="btn btn-icon btn-sm" title="Edit note" @click="startNoteEdit(h)">
+                        <Icon name="edit" :size="12" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Currently Tracked Active Hardware Baseline -->
+        <div class="card flush">
+          <div class="card-head" style="padding-bottom: 12px">
+            <div>
+              <h3 class="card-title">Currently Installed Hardware</h3>
+              <p class="card-sub">Active monitors and internal components being tracked for changes.</p>
+            </div>
+            <div class="card-actions">
+              <span class="badge badge-neutral">{{ hwActive.length }} tracked</span>
+            </div>
+          </div>
+          <div v-if="!hwActive.length" class="empty" style="padding: 20px">Waiting for first inventory sync from agent.</div>
+          <div v-else class="table-wrap">
+            <table class="data">
+              <thead>
+                <tr>
+                  <th>Part</th>
+                  <th>Model / Name</th>
+                  <th>First Seen</th>
+                  <th>Last Seen</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="p in hwActive" :key="p.id">
+                  <td><span class="badge badge-neutral">{{ partTypeLabel(p.part_type) }}</span></td>
+                  <td class="cell-main">{{ p.part_label }}</td>
+                  <td class="faint nowrap" style="font-size: 12px">{{ fmtDateTime(p.first_seen_at) }}</td>
+                  <td class="faint nowrap" style="font-size: 12px">{{ relative(p.last_seen_at) }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>

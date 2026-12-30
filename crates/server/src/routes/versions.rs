@@ -196,3 +196,206 @@ pub async fn delete_version(
     state.broadcast(json!({"type": "versions_changed"}));
     Ok(Json(json!({"ok": true})))
 }
+
+/// One-click sync of the latest Windows & Linux agent binaries from GitHub Releases.
+pub async fn sync_github_release(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+
+    let repo = std::env::var("OPENENDPOINT_GITHUB_REPO")
+        .unwrap_or_else(|_| "calz-openslops/openendpoint".to_string());
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let res = state
+        .http
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| AppError::bad(format!("GitHub API request failed: {e}")))?;
+
+    if !res.status().is_success() {
+        return Err(AppError::bad(format!(
+            "GitHub Releases returned HTTP {}",
+            res.status()
+        )));
+    }
+
+    let release: Value = res
+        .json()
+        .await
+        .map_err(|e| AppError::bad(format!("invalid GitHub release JSON: {e}")))?;
+
+    let tag = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let version = tag.trim_start_matches('v').to_string();
+    if semver::Version::parse(&version).is_err() {
+        return Err(AppError::bad(format!("unexpected release tag '{tag}'")));
+    }
+
+    let assets = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AppError::bad("GitHub release contains no downloadable assets"))?;
+
+    let dir = state.data_dir.join("agents");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(AppError::internal)?;
+
+    let targets = [
+        ("openendpoint-agent-linux-x86_64", "linux", "x86_64", ""),
+        (
+            "openendpoint-agent-windows-x86_64.exe",
+            "windows",
+            "x86_64",
+            ".exe",
+        ),
+    ];
+
+    let mut synced = Vec::new();
+    let now = openendpoint_common::now_ms();
+
+    for (asset_name, platform, arch, ext) in targets {
+        let Some(dl_url) = assets.iter().find_map(|a| {
+            let name = a.get("name")?.as_str()?;
+            if name == asset_name {
+                a.get("browser_download_url")?.as_str().map(String::from)
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+
+        let resp = state
+            .http
+            .get(&dl_url)
+            .timeout(std::time::Duration::from_secs(90))
+            .send()
+            .await
+            .map_err(|e| AppError::bad(format!("failed downloading {asset_name}: {e}")))?;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let data = resp
+            .bytes()
+            .await
+            .map_err(|e| AppError::bad(format!("failed reading {asset_name}: {e}")))?;
+        let sha256 = hex::encode(Sha256::digest(&data));
+        let filename = format!("openendpoint-agent-{platform}-{arch}-{version}{ext}");
+        let path = dir.join(&filename);
+        tokio::fs::write(&path, &data)
+            .await
+            .map_err(AppError::internal)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let mut tx = state.db.begin().await?;
+        sqlx::query(
+            "UPDATE agent_versions SET is_latest = FALSE WHERE platform = $1 AND arch = $2",
+        )
+        .bind(platform)
+        .bind(arch)
+        .execute(&mut *tx)
+        .await?;
+
+        let existing: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM agent_versions WHERE filename = $1 AND platform = $2 AND arch = $3",
+        )
+        .bind(&filename)
+        .bind(platform)
+        .bind(arch)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some((eid,)) = existing {
+            sqlx::query(
+                "UPDATE agent_versions
+                 SET version = $1, path = $2, sha256 = $3, size = $4, notes = $5, is_latest = TRUE, created_at = $6
+                 WHERE id = $7",
+            )
+            .bind(&version)
+            .bind(path.to_string_lossy().to_string())
+            .bind(&sha256)
+            .bind(data.len() as i64)
+            .bind(format!("Synced from GitHub Release {tag}"))
+            .bind(now)
+            .bind(&eid)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO agent_versions (id, version, platform, arch, filename, path, sha256, size, notes, is_latest, created_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10)",
+            )
+            .bind(&id)
+            .bind(&version)
+            .bind(platform)
+            .bind(arch)
+            .bind(&filename)
+            .bind(path.to_string_lossy().to_string())
+            .bind(&sha256)
+            .bind(data.len() as i64)
+            .bind(format!("Synced from GitHub Release {tag}"))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        synced.push(format!("{platform}/{arch}"));
+    }
+
+    // Also refresh OpenEndpoint-Agent-Setup.exe if present in the GitHub release
+    if let Some(setup_url) = assets.iter().find_map(|a| {
+        if a.get("name")?.as_str()? == "OpenEndpoint-Agent-Setup.exe" {
+            a.get("browser_download_url")?.as_str().map(String::from)
+        } else {
+            None
+        }
+    }) {
+        if let Ok(resp) = state
+            .http
+            .get(&setup_url)
+            .timeout(std::time::Duration::from_secs(90))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    let _ = tokio::fs::write(dir.join("OpenEndpoint-Agent-Setup.exe"), &bytes).await;
+                }
+            }
+        }
+    }
+
+    if synced.is_empty() {
+        return Err(AppError::bad(format!(
+            "No matching agent binaries found in GitHub release {tag}"
+        )));
+    }
+
+    audit(
+        &state,
+        &claims.username,
+        "version.sync_github",
+        &format!("{tag} ({})", synced.join(", ")),
+    )
+    .await;
+    state.broadcast(json!({"type": "versions_changed"}));
+    Ok(Json(json!({
+        "ok": true,
+        "version": version,
+        "tag": tag,
+        "synced": synced,
+    })))
+}

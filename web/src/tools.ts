@@ -4,7 +4,7 @@ export interface ToolTab {
 }
 
 export interface PlatformTool {
-  id: 'tool1' | 'tool2' | 'tool3' | 'tool4' | 'tool5' | 'tool6'
+  id: 'tool1' | 'tool2' | 'tool3' | 'tool4' | 'tool5' | 'tool6' | 'tool7'
   code: string
   name: string
   shortName: string
@@ -97,6 +97,16 @@ export const PLATFORM_TOOLS: PlatformTool[] = [
       { label: 'Monthly Energy', path: '/tools/reporting/energy' },
       { label: 'Custom Dashboards', path: '/tools/reporting/dashboards' },
     ],
+  },
+  {
+    id: 'tool7',
+    code: 'Tool 7',
+    name: 'Device Map',
+    shortName: 'Last Location Map',
+    description: 'Free OpenStreetMap last-known device location map (GPS + IP geolocation), movement trail, and missing-device alerts.',
+    icon: 'mapPin',
+    tone: 'accent',
+    basePath: '/tools/map',
   },
 ]
 

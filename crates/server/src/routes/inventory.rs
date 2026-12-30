@@ -423,6 +423,8 @@ fn sanitize_source(raw: &str) -> String {
         | "agent.status"
         | "agent.os"
         | "agent.version"
+        | "agent.hardware_id"
+        | "agent.serial_number"
         | "agent.location"
         | "agent.organization"
         | "agent.department"

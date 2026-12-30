@@ -9,6 +9,9 @@ use serde_json::{json, Map, Value};
 
 const EDITABLE: &[&str] = &[
     "site_name",
+    "public_url",
+    "auto_migrate_agents",
+    "agent_auto_update",
     "electricity_rate",
     "currency",
     "alerting_enabled",
@@ -86,6 +89,14 @@ pub async fn patch_settings(
             continue;
         }
         match key.as_str() {
+            "public_url" => {
+                val = openendpoint_common::normalize_server_url(&val)
+                    .map_err(AppError::bad)?;
+            }
+            "auto_migrate_agents" | "agent_auto_update" => {
+                let on = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+                val = on.to_string();
+            }
             "electricity_rate" => {
                 let rate: f64 = val
                     .parse()
@@ -181,4 +192,78 @@ pub async fn rotate_enrollment(
     set_setting(&state, "enrollment_key", &key).await?;
     audit(&state, &claims.username, "settings.rotate_enrollment", "").await;
     Ok(Json(json!({"enrollment_key": key})))
+}
+
+#[derive(Deserialize)]
+pub struct PublicUrlTest {
+    pub url: Option<String>,
+}
+
+/// Test reachability and TLS validity of a configured HTTPS/HTTP public endpoint URL.
+pub async fn test_public_url(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<PublicUrlTest>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+    let raw = match body.url {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => crate::state::public_url(&state).await.unwrap_or_default(),
+    };
+    let normalized = openendpoint_common::normalize_server_url(&raw).map_err(AppError::bad)?;
+    if normalized.is_empty() {
+        return Err(AppError::bad("enter a public URL first (e.g. https://endpoint.yourdomain.com)"));
+    }
+    let health_url = format!("{normalized}/api/health");
+    let https = normalized.starts_with("https://");
+    let started = std::time::Instant::now();
+    match state
+        .http
+        .get(&health_url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(res) => {
+            let status = res.status().as_u16();
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let payload = res.json::<Value>().await.ok();
+            let valid_oe = payload
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(|s| s.as_str())
+                == Some("ok");
+            let version = payload
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if (200..300).contains(&status) && valid_oe {
+                Ok(Json(json!({
+                    "ok": true,
+                    "url": normalized,
+                    "https": https,
+                    "status": status,
+                    "latency_ms": latency_ms,
+                    "version": version,
+                })))
+            } else {
+                Ok(Json(json!({
+                    "ok": false,
+                    "url": normalized,
+                    "https": https,
+                    "status": status,
+                    "latency_ms": latency_ms,
+                    "error": format!("Endpoint responded with HTTP {status}, but did not return OpenEndpoint /api/health JSON."),
+                })))
+            }
+        }
+        Err(e) => Ok(Json(json!({
+            "ok": false,
+            "url": normalized,
+            "https": https,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "error": format!("Connection failed: {e}"),
+        }))),
+    }
 }

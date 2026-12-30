@@ -128,6 +128,24 @@ pub struct HardwareInventory {
     pub monitors: Vec<Value>,
 }
 
+/// Optional device geolocation reported by an agent (built-in Windows/Linux GPS or Wi-Fi Location Services).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceLocation {
+    pub lat: f64,
+    pub lng: f64,
+    #[serde(default)]
+    pub accuracy_m: Option<f64>,
+    /// "gps" | "wifi" | "os_location"
+    #[serde(default = "default_loc_source")]
+    pub source: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+fn default_loc_source() -> String {
+    "gps".into()
+}
+
 /// Batch pushed by the agent. Metrics are usually one sample per interval; the
 /// server also accepts small backfills and logs in the same request.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -138,6 +156,12 @@ pub struct IngestRequest {
     pub agent_version: String,
     #[serde(default)]
     pub hostname: String,
+    /// Stable hardware fingerprint (derived from BIOS/SMBIOS UUID, motherboard serial, or physical MAC).
+    #[serde(default)]
+    pub hardware_id: Option<String>,
+    /// Optional BIOS/system serial number for enterprise asset tracking.
+    #[serde(default)]
+    pub serial_number: Option<String>,
     #[serde(default)]
     pub os: String,
     #[serde(default)]
@@ -154,6 +178,9 @@ pub struct IngestRequest {
     /// Optional hardware inventory snapshot (MAC, CPU, RAM, HDD/SSD/M.2, Monitors).
     #[serde(default)]
     pub inventory: Option<HardwareInventory>,
+    /// Optional GPS / OS Location Services reading from the device (e.g. laptop).
+    #[serde(default)]
+    pub location: Option<DeviceLocation>,
     /// Optional update status from a previous self-update.
     #[serde(default)]
     pub update_status: Option<UpdateStatus>,
@@ -292,6 +319,9 @@ pub struct AgentConfig {
     pub collect_error_logs: bool,
     #[serde(default)]
     pub log_tail_lines: u64,
+    /// Optional public HTTPS endpoint URL pushed by the server when auto-migration is enabled.
+    #[serde(default)]
+    pub server_url: Option<String>,
 }
 
 fn default_interval() -> u64 {
@@ -329,8 +359,31 @@ impl Default for AgentConfig {
             collect_security_logs: true,
             collect_error_logs: true,
             log_tail_lines: 400,
+            server_url: None,
         }
     }
+}
+
+/// Normalize and validate an OpenEndpoint server base URL (`http://` or `https://`).
+pub fn normalize_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("server URL cannot contain spaces".into());
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return Err("server URL must start with https:// or http://".into());
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err("server URL must include a hostname or domain".into());
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +392,15 @@ pub struct EnrollRequest {
     pub hostname: String,
     #[serde(default)]
     pub name: String,
+    /// Stable hardware fingerprint surviving OS wipes, agent reinstalls, and hostname renames.
+    #[serde(default)]
+    pub hardware_id: Option<String>,
+    /// Optional BIOS/chassis serial number.
+    #[serde(default)]
+    pub serial_number: Option<String>,
+    /// Physical NIC MAC addresses for fallback deduplication against older pre-v0.4.2 enrollments.
+    #[serde(default)]
+    pub mac_addresses: Vec<String>,
     pub os: String,
     pub platform: String,
     pub arch: String,

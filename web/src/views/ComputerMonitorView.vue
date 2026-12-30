@@ -533,6 +533,9 @@ onBeforeUnmount(() => {
             {{ a.name }}{{ a.online ? '' : ' · offline' }}
           </option>
         </select>
+        <RouterLink v-if="agent" :to="`/endpoints/${id}?tab=history`" class="btn">
+          <Icon name="clock" :size="15" /> Hardware History
+        </RouterLink>
         <button class="btn" :disabled="exporting || !agent" @click="exportCsv">
           <span v-if="exporting" class="spinner"></span>
           <Icon v-else name="download" :size="15" /> Export CSV
@@ -733,6 +736,13 @@ onBeforeUnmount(() => {
               <div class="stat-trio-item"><div class="k">CPU / GPU Peak</div><div class="v">{{ fmtTemp(cpuTempStat.peak) }} / {{ fmtTemp(gpuTempStat.peak) }}</div></div>
             </div>
             <EndpointChart :option="thermalOption" height="220px" />
+            <div
+              v-if="agent.os === 'windows' && (latest?.cpu_temp_c ?? agent.cpu_temp_c) === null"
+              class="faint"
+              style="font-size: 11.5px; margin-top: 8px"
+            >
+              Windows desktop boards that don't expose ACPI thermal zones require <strong>LibreHardwareMonitor</strong> (or OpenHardwareMonitor) WMI running to read CPU die temperature without installing unsigned kernel drivers.
+            </div>
           </div>
         </div>
 

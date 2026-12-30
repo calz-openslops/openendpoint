@@ -141,8 +141,30 @@ async fn main() -> anyhow::Result<()> {
             "/agents/{id}/metrics",
             get(routes::telemetry::agent_metrics),
         )
-        .route("/agents/{id}/push-update", post(routes::agents::push_update))
-        .route("/agents/{id}/logs", get(routes::telemetry::agent_logs))
+        .route(
+            "/agents/push-update-batch",
+            post(routes::agents::push_update_batch),
+        )
+        .route(
+            "/agents/{id}/push-update",
+            post(routes::agents::push_update).delete(routes::agents::cancel_pending_update),
+        )
+        .route(
+            "/agents/{id}/logs",
+            get(routes::telemetry::agent_logs),
+        )
+        .route(
+            "/agents/{id}/hardware-history",
+            get(routes::hw_history::get_hardware_history),
+        )
+        .route(
+            "/agents/{id}/hardware-history/pending/{part_id}/confirm",
+            post(routes::hw_history::confirm_pending_change),
+        )
+        .route(
+            "/agents/{id}/hardware-history/{history_id}",
+            axum::routing::patch(routes::hw_history::update_history_note),
+        )
         .route("/logs", get(routes::telemetry::list_logs))
         .route(
             "/logs/templates",
@@ -186,12 +208,20 @@ async fn main() -> anyhow::Result<()> {
             post(routes::settings::test_telegram),
         )
         .route(
+            "/settings/public-url/test",
+            post(routes::settings::test_public_url),
+        )
+        .route(
             "/settings/enrollment-key/rotate",
             post(routes::settings::rotate_enrollment),
         )
         .route(
             "/versions",
             get(routes::versions::list_versions).post(routes::versions::upload_version),
+        )
+        .route(
+            "/versions/sync-github",
+            post(routes::versions::sync_github_release),
         )
         .route(
             "/versions/{id}",
@@ -273,6 +303,23 @@ async fn main() -> anyhow::Result<()> {
             "/reporting/dashboards/{id}",
             axum::routing::patch(routes::reporting::update_dashboard)
                 .delete(routes::reporting::delete_dashboard),
+        )
+        .route("/map/devices", get(routes::map::list_map_devices))
+        .route(
+            "/map/devices/{id}/history",
+            get(routes::map::device_location_history),
+        )
+        .route(
+            "/map/devices/{id}/missing",
+            axum::routing::patch(routes::map::set_device_missing),
+        )
+        .route(
+            "/map/devices/{id}/location",
+            axum::routing::patch(routes::map::set_device_location),
+        )
+        .route(
+            "/map/devices/{id}/locate-ip",
+            post(routes::map::locate_device_ip),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -541,8 +588,15 @@ async fn ensure_env_admin(state: &SharedState) -> anyhow::Result<()> {
 }
 
 async fn bootstrap(state: &SharedState) -> anyhow::Result<()> {
+    let env_public_url = std::env::var("OPENENDPOINT_PUBLIC_URL")
+        .ok()
+        .and_then(|v| openendpoint_common::normalize_server_url(&v).ok())
+        .unwrap_or_default();
     let defaults = [
         ("site_name", "openendpoint"),
+        ("public_url", env_public_url.as_str()),
+        ("auto_migrate_agents", "false"),
+        ("agent_auto_update", "false"),
         ("alerting_enabled", "true"),
         ("electricity_rate", "0.87"),
         ("currency", "USD"),
@@ -611,6 +665,7 @@ async fn bootstrap(state: &SharedState) -> anyhow::Result<()> {
     }
     routes::log_rules::seed_builtin_templates(state).await?;
     routes::inventory::seed_default_columns(state).await?;
+    routes::hw_history::seed_initial_hardware_parts(state).await?;
     Ok(())
 }
 
@@ -619,8 +674,17 @@ async fn background_tasks(state: SharedState) {
     cleanup.tick().await;
     let mut offline = tokio::time::interval(Duration::from_secs(60));
     offline.tick().await;
+    let mut hw_sweep = tokio::time::interval(Duration::from_secs(15 * 60));
+    hw_sweep.tick().await;
     loop {
         tokio::select! {
+            _ = hw_sweep.tick() => {
+                if let Ok(promoted) = routes::hw_history::promote_all_expired(&state).await {
+                    if promoted > 0 {
+                        tracing::info!(promoted, "archived hardware changes past 24h confirmation window");
+                    }
+                }
+            }
             _ = cleanup.tick() => {
                 let days = state::get_u64(&state, "retention_days", 90).await as i64;
                 let cutoff = openendpoint_common::now_ms() - days * 86_400_000;
