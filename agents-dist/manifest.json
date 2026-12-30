@@ -1,7 +1,7 @@
 {
-  "version": "0.4.0",
+  "version": "0.4.1",
   "entries": [
-    {"platform":"linux","arch":"x86_64","filename":"openendpoint-agent-linux-x86_64","version":"0.4.0","notes":"Static Linux agent (musl, low-resource)"},
-    {"platform":"windows","arch":"x86_64","filename":"openendpoint-agent-windows-x86_64.exe","version":"0.4.0","notes":"Windows x86_64 agent (low-resource, native UI)"}
+    {"platform":"linux","arch":"x86_64","filename":"openendpoint-agent-linux-x86_64","version":"0.4.1","notes":"Static Linux agent (musl, low-resource)"},
+    {"platform":"windows","arch":"x86_64","filename":"openendpoint-agent-windows-x86_64.exe","version":"0.4.1","notes":"Windows x86_64 agent (low-resource, native UI)"}
   ]
 }

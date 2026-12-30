@@ -761,3 +761,58 @@ table.data .num { font-family: var(--mono); font-size: 12px; font-variant-numeri
 .preset-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); cursor: pointer; text-align: left; }
 .preset-btn:hover { border-color: var(--line-strong); }
 .preset-btn.active { border-color: var(--crit); background: rgba(220, 38, 38, 0.08); }
+
+/* ---------- Tool 3 Clean Google-Sheets-style Inventory Grid ---------- */
+.gsheet-summary { display: flex; align-items: stretch; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.gsheet-stat { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; min-width: 145px; display: flex; flex-direction: column; gap: 2px; }
+.gsheet-stat.clickable { cursor: pointer; transition: border-color .15s, background .15s; }
+.gsheet-stat.clickable:hover { border-color: var(--primary-ink); background: var(--surface-2); }
+.gsheet-stat.active { border-color: var(--primary-ink); background: var(--primary-soft); }
+.gsheet-stat-label { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; display: flex; align-items: center; gap: 6px; }
+.gsheet-stat-val { font-size: 20px; font-weight: 700; color: var(--text); line-height: 1.2; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 6px; }
+.gsheet-stat-sub { font-size: 11.5px; font-weight: 500; color: var(--faint); }
+.gsheet-cat-card { flex: 1 1 260px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+.gsheet-cat-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.gsheet-cat-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 12px; cursor: pointer; transition: border-color .15s, background .15s; }
+.gsheet-cat-pill:hover { border-color: var(--primary-ink); }
+.gsheet-cat-pill.active { border-color: var(--primary-ink); background: var(--primary-soft); color: var(--primary-ink); font-weight: 600; }
+.gsheet-cat-count { font-size: 11px; font-weight: 700; padding: 0 5px; border-radius: 999px; background: var(--surface); color: var(--muted); font-variant-numeric: tabular-nums; }
+.gsheet-shell { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+.gsheet-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.gsheet-active-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 7px 14px; border-bottom: 1px solid var(--line); background: var(--surface-2); font-size: 11.5px; }
+.gsheet-wrap { overflow: auto; max-height: calc(100vh - 250px); min-height: 360px; position: relative; background: var(--surface); }
+.gsheet-table { border-collapse: separate; border-spacing: 0; table-layout: fixed; width: max-content; min-width: 100%; font-size: 12.5px; }
+.gsheet-table th, .gsheet-table td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 0; vertical-align: middle; box-sizing: border-box; }
+.gsheet-table thead th { position: sticky; top: 0; z-index: 4; background: var(--surface-2); color: var(--text); font-weight: 600; text-align: left; user-select: none; }
+.gsheet-table th.sticky-col, .gsheet-table td.sticky-col { position: sticky; left: 0; z-index: 2; background: var(--surface-2); text-align: center; }
+.gsheet-table thead th.sticky-col { z-index: 6; }
+.gsheet-th-inner { display: flex; align-items: center; gap: 5px; padding: 0 24px 0 10px; height: 38px; position: relative; }
+.gsheet-th-inner.draggable { cursor: grab; }
+.gsheet-th-inner.draggable:active { cursor: grabbing; }
+.gsheet-table thead th.col-dragging { opacity: 0.45; background: var(--primary-soft); }
+.gsheet-table thead th.col-drop-left { box-shadow: inset 3px 0 0 0 var(--primary-ink); }
+.gsheet-table thead th.col-drop-right { box-shadow: inset -3px 0 0 0 var(--primary-ink); }
+.gsheet-table tbody td.col-drop-left { box-shadow: inset 2px 0 0 0 var(--primary-ink); }
+.gsheet-table tbody td.col-drop-right { box-shadow: inset -2px 0 0 0 var(--primary-ink); }
+.gsheet-th-title { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gsheet-th-menu-btn { position: absolute; right: 5px; top: 50%; transform: translateY(-50%); width: 20px; height: 20px; border-radius: 4px; border: none; background: transparent; color: var(--faint); cursor: pointer; display: grid; place-items: center; font-size: 11px; }
+.gsheet-th-menu-btn:hover, .gsheet-th-menu-btn.filtered { background: var(--line); color: var(--primary-ink); }
+.gsheet-resize { position: absolute; right: 0; top: 0; bottom: 0; width: 5px; cursor: col-resize; z-index: 5; }
+.gsheet-resize:hover { background: var(--primary-ink); opacity: 0.45; }
+.gsheet-td-cell { padding: 0 10px; height: 36px; display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gsheet-td-cell.editable { cursor: text; }
+.gsheet-td-cell.editable:hover { background: rgba(131, 215, 234, 0.1); }
+.gsheet-table tbody tr:hover td { background: rgba(131, 215, 234, 0.05); }
+.gsheet-table tbody td.editing { padding: 0; outline: 2px solid var(--primary-ink); outline-offset: -2px; background: var(--surface) !important; z-index: 2; }
+.gsheet-cell-input { width: 100%; height: 36px; border: none; background: var(--surface); color: var(--text); padding: 0 10px; font-size: 12.5px; font-family: inherit; outline: none; }
+.gsheet-col-menu { position: fixed; z-index: 90; width: 230px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.2); padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.gsheet-col-menu button { border: none; background: transparent; color: var(--text); text-align: left; padding: 6px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.gsheet-col-menu button:hover { background: var(--surface-2); }
+.gsheet-col-menu button:disabled { opacity: 0.4; cursor: default; }
+.gsheet-col-menu button.danger { color: var(--crit); }
+.gsheet-col-menu .menu-sep { height: 1px; background: var(--line); margin: 4px 0; }
+.gsheet-col-filter-box { padding: 4px 6px 6px; display: flex; flex-direction: column; gap: 6px; }
+.gsheet-col-filter-box input { width: 100%; height: 28px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-2); color: var(--text); padding: 0 8px; font-size: 12px; outline: none; }
+.gsheet-col-filter-box input:focus { border-color: var(--primary-ink); background: var(--surface); }
+.gsheet-sync-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--good); display: inline-block; flex: 0 0 auto; }
+.gsheet-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--line); background: var(--surface-2); font-size: 11.5px; color: var(--muted); }

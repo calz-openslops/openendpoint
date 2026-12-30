@@ -291,14 +291,16 @@ pub async fn ingest(
             "UPDATE agents
              SET mac_addresses = $1,
                  cpu_model = COALESCE(NULLIF($2, ''), cpu_model),
-                 ram_detail = COALESCE(NULLIF($3, ''), ram_detail),
-                 storage_drives = $4,
-                 monitors = $5,
-                 inventory_synced_at = $6
-             WHERE id = $7",
+                 gpu_model = COALESCE(NULLIF($3, ''), gpu_model),
+                 ram_detail = COALESCE(NULLIF($4, ''), ram_detail),
+                 storage_drives = $5,
+                 monitors = $6,
+                 inventory_synced_at = $7
+             WHERE id = $8",
         )
         .bind(json!(inv.mac_addresses))
         .bind(inv.cpu_model.as_deref().unwrap_or(""))
+        .bind(inv.gpu_model.as_deref().unwrap_or(""))
         .bind(inv.ram_detail.as_deref().unwrap_or(""))
         .bind(json!(inv.storage_drives))
         .bind(json!(inv.monitors))
@@ -307,6 +309,25 @@ pub async fn ingest(
         .execute(&state.db)
         .await?;
         let _ = crate::routes::inventory::apply_rules_for_agent(&state, &agent.id, false).await;
+    }
+
+    // Backfill gpu_model from metric telemetry extra.gpu_name so existing v0.4.0 agents populate GPU automatically
+    if let Some(gpu_name) = body
+        .metrics
+        .as_ref()
+        .and_then(|m| m.extra.as_ref())
+        .and_then(|e| e.get("gpu_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = sqlx::query(
+            "UPDATE agents SET gpu_model = $1 WHERE id = $2 AND gpu_model = ''",
+        )
+        .bind(gpu_name)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await;
     }
 
     if let Some(status) = body.update_status.as_ref() {

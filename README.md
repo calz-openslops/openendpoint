@@ -1,4 +1,4 @@
-# openendpoint (`v0.4.0`)
+# openendpoint (`v0.4.1`)
 
 **openendpoint** (`endpoint cybersecurity`) is a modular, self-hosted **IT security endpoint reporting and management platform** for Windows and Linux fleets — focused on clean visibility, telemetry, logs, inventory, remote administration, and reporting without intrusive antivirus overhead.
 
@@ -6,18 +6,18 @@
 
 - **Tool 1 · Hardware & Energy** — Enterprise live spreadsheet table across all computers (CPU, RAM, GPU, Power, Laptop Battery Lifespan) with per-computer live performance graphs (`Live / 1H / 3H / 8H / 24H / 1W / 1M / Custom`), exact `Min / Avg / Peak` readouts, and selectable chart types (`Area / Line / Bar / Step / Gauge`).
 - **Tool 2 · Logs** — Endpoint log explorer with 24 pre-loaded Windows Security & Critical event templates, plain-English explanations, `Low / High / Emergency` threat levels, and per-machine or global alert ignore rules to prevent Telegram spam.
-- **Tool 3 · Computer Inventory** — Auto-synced hardware inventory (Hostname, MAC Address, CPU, RAM, HDD/SSD/M.2 drives, HDMI/DP/VGA monitors) paired with Organization, Location, and Department records, bulk assignment, and automated assignment rules.
+- **Tool 3 · Computer Inventory** — Google-Sheets-style hardware inventory with auto-synced fields (Hostname, MAC Address, CPU, GPU, RAM, HDD/SSD/M.2 drives, HDMI/DP/VGA monitors), inline cell editing, per-column dropdown filtering, insert/delete/drag-and-drop column reordering, live totals (Computers, Monitors, Laptops & Categories), and auto-assign rules.
 - **Tool 4 · Remote & Software** — PowerShell & Shell Remote Portal, Display Portal screen access, direct software deployment (upload `.msi/.exe/.deb/.ps1/.sh` installers or silent CLI commands), and **Emergency Screen Broadcast** takeover for fires or building emergencies.
 - **Tool 5 · Alerting** — Unified alert inbox, global pause switch, per-tool alert rules, and notification channels (Telegram + extensible channels).
 - **Tool 6 · Reporting** — Multi-tool custom report builder, **Monthly Organization Energy** billing report (CSV/PDF), and customizable live dashboards.
-- **Low-Resource Endpoint Agent (`v0.4.0`)** — Optimized for old hardware (single-threaded Tokio runtime, targeted sysinfo refreshes, ~3.3–4.1 MB stripped binaries), running with administrator/SYSTEM/root privileges for full remote control, plus a native OS **Agent Updater UI** (`openendpoint-agent ui`) for both Windows and Linux.
+- **Low-Resource Endpoint Agent (`v0.4.1`)** — Optimized for old hardware (single-threaded Tokio runtime, targeted sysinfo refreshes, ~3.3–4.1 MB stripped binaries), running with administrator/SYSTEM/root privileges for full remote control, GPU/hardware inventory syncing, plus a native OS **Agent Updater UI** (`openendpoint-agent ui`) for both Windows and Linux.
 
 ## Quick Start with Docker
 
 Pull the prebuilt image from GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/calz-openslops/openendpoint:0.4.0
+docker pull ghcr.io/calz-openslops/openendpoint:0.4.1
 ```
 
 Or run the full stack (PostgreSQL 16 + Redis 7 + openendpoint) with Docker Compose:
@@ -29,12 +29,12 @@ chmod 600 .env
 docker compose up -d --build
 ```
 
-## Deploying the Endpoint Agent (`v0.4.0`)
+## Deploying the Endpoint Agent (`v0.4.1`)
 
 ### Windows (PowerShell or Setup Installer)
 - **Download `OpenEndpoint-Agent-Setup.exe`** from [GitHub Releases](https://github.com/calz-openslops/openendpoint/releases/latest) or your server's `/download/OpenEndpoint-Agent-Setup.exe`, or run from an Administrator PowerShell window:
   ```powershell
-  Invoke-WebRequest "https://github.com/calz-openslops/openendpoint/releases/download/v0.4.0/OpenEndpoint-Agent-Setup.exe" -OutFile "$env:TEMP\OpenEndpoint-Agent-Setup.exe"
+  Invoke-WebRequest "https://github.com/calz-openslops/openendpoint/releases/download/v0.4.1/OpenEndpoint-Agent-Setup.exe" -OutFile "$env:TEMP\OpenEndpoint-Agent-Setup.exe"
   Start-Process "$env:TEMP\OpenEndpoint-Agent-Setup.exe" -ArgumentList '--server "http://YOUR_SERVER:10084" --key "oe_enroll_..."' -Verb RunAs
   ```
 - Open the native Windows Agent Updater UI anytime from **Start Menu → OpenEndpoint Agent** or `openendpoint-agent.exe ui`.
@@ -42,12 +42,12 @@ docker compose up -d --build
 ### Linux (CLI, `.deb` Package, or `.tar.gz`)
 - **One-liner CLI**:
   ```bash
-  curl -fsSL https://github.com/calz-openslops/openendpoint/releases/download/v0.4.0/install.sh | sudo sh -s -- --server http://YOUR_SERVER:10084 --key oe_enroll_...
+  curl -fsSL https://github.com/calz-openslops/openendpoint/releases/download/v0.4.1/install.sh | sudo sh -s -- --server http://YOUR_SERVER:10084 --key oe_enroll_...
   ```
 - **Debian / Ubuntu `.deb` package**:
   ```bash
-  curl -fsSLO https://github.com/calz-openslops/openendpoint/releases/download/v0.4.0/openendpoint-agent_0.4.0_amd64.deb
-  sudo dpkg -i openendpoint-agent_0.4.0_amd64.deb
+  curl -fsSLO https://github.com/calz-openslops/openendpoint/releases/download/v0.4.1/openendpoint-agent_0.4.1_amd64.deb
+  sudo dpkg -i openendpoint-agent_0.4.1_amd64.deb
   sudo openendpoint-agent enroll --server http://YOUR_SERVER:10084 --key oe_enroll_...
   sudo openendpoint-agent install-service
   ```

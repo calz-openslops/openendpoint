@@ -3,52 +3,106 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
-import StatCard from '../components/StatCard.vue'
 import { api, downloadBlob } from '../api'
 import { toast } from '../toast'
 import { onLive } from '../live'
 import { canOperate } from '../session'
-import { fmtBytes, fmtDateTime, initials, relative } from '../utils'
-import type { Agent, InventoryAutoRule, MacEntry, MonitorInfo, StorageDrive } from '../types'
+import { fmtBytes, money } from '../utils'
+import type { Agent, InventoryAutoRule, InventoryColumn, MacEntry, MonitorInfo, StorageDrive } from '../types'
+
+// Reliable auto-focus directive for inline cell inputs inside v-for
+const vFocus = {
+  mounted(el: HTMLInputElement) {
+    el.focus()
+    if (el.type !== 'date') el.select()
+  },
+}
+
+const DATA_SOURCE_OPTIONS = [
+  { value: 'manual', label: 'Manual cell (editable)', defaultName: '', width: 145 },
+  { value: 'agent.gpu', label: 'Agent · GPU', defaultName: 'GPU', width: 205 },
+  { value: 'agent.hostname', label: 'Agent · Hostname', defaultName: 'Hostname', width: 175 },
+  { value: 'agent.mac_address', label: 'Agent · MAC Address', defaultName: 'MAC Address', width: 165 },
+  { value: 'agent.monitor', label: 'Agent · Monitor (HDMI / DP / VGA)', defaultName: 'Monitor', width: 195 },
+  { value: 'agent.ram', label: 'Agent · RAM', defaultName: 'RAM', width: 110 },
+  { value: 'agent.cpu', label: 'Agent · CPU', defaultName: 'CPU', width: 215 },
+  { value: 'agent.storage', label: 'Agent · HDD / SSD / M.2', defaultName: 'HDD/SSD/M.2', width: 190 },
+  { value: 'agent.status', label: 'Agent · Status (Online / Offline)', defaultName: 'Status', width: 115 },
+  { value: 'agent.location', label: 'Agent · Location (editable)', defaultName: 'Location', width: 145 },
+  { value: 'agent.organization', label: 'Agent · Organization (editable)', defaultName: 'Organization', width: 150 },
+  { value: 'agent.department', label: 'Agent · Department (editable)', defaultName: 'Department', width: 145 },
+  { value: 'agent.assigned_user', label: 'Agent · Assigned User (editable)', defaultName: 'Assigned User', width: 150 },
+  { value: 'agent.asset_tag', label: 'Agent · Asset Tag (editable)', defaultName: 'Asset Tag', width: 125 },
+  { value: 'agent.note', label: 'Agent · Note (editable)', defaultName: 'Note', width: 220 },
+  { value: 'agent.os', label: 'Agent · Operating System', defaultName: 'OS', width: 145 },
+  { value: 'agent.version', label: 'Agent · Agent Version', defaultName: 'Agent Version', width: 115 },
+  { value: 'auto_no', label: 'Auto · Row Number (1, 2, 3…)', defaultName: 'No', width: 56 },
+]
+
+const QUICK_INSERT_SOURCES = [
+  'agent.gpu',
+  'agent.organization',
+  'agent.department',
+  'agent.assigned_user',
+  'agent.asset_tag',
+  'agent.os',
+]
+
+const CATEGORY_PRESETS = ['Laptop', 'Desktop', 'Workstation', 'Server', 'All-in-One', 'Mini PC']
+
+const READONLY_SOURCES = new Set([
+  'auto_no',
+  'agent.hostname',
+  'agent.mac_address',
+  'agent.monitor',
+  'agent.ram',
+  'agent.cpu',
+  'agent.gpu',
+  'agent.storage',
+  'agent.status',
+  'agent.os',
+  'agent.version',
+])
 
 const operator = computed(() => canOperate())
+const columns = ref<InventoryColumn[]>([])
 const computers = ref<Agent[]>([])
 const rules = ref<InventoryAutoRule[]>([])
-const loading = ref(true)
+const initialLoading = ref(true)
+const saveState = ref<'idle' | 'saving' | 'saved'>('idle')
 
-// Filters
+// Clean search, column dropdown filters, and sorting
 const search = ref('')
-const orgFilter = ref('')
-const locFilter = ref('')
-const deptFilter = ref('')
-const statusFilter = ref<'all' | 'online' | 'offline'>('all')
+const colFilters = reactive<Record<string, string>>({})
+const sortColKey = ref('')
+const sortDir = ref<'asc' | 'desc'>('asc')
 
-// Bulk selection
-const selectedIds = ref<string[]>([])
+// Clean single-click inline editing
+const editing = ref<{
+  agentId: string
+  colKey: string
+  rowIdx: number
+  colIdx: number
+  original: string
+} | null>(null)
+const editDraft = ref('')
 
-// Edit single asset modal
-const showEdit = ref(false)
-const editing = ref<Agent | null>(null)
-const savingEdit = ref(false)
-const editForm = reactive({
-  organization: '',
-  location: '',
-  department: '',
-  assigned_user: '',
-  asset_tag: '',
-  notes: '',
+// Column header dropdown menu (includes clean Google-Sheets-style filter!)
+const menuState = ref<{ col: InventoryColumn; x: number; y: number } | null>(null)
+
+// Insert / Edit Column Modal
+const showColModal = ref(false)
+const editingCol = ref<InventoryColumn | null>(null)
+const savingCol = ref(false)
+const colForm = reactive({
+  label: '',
+  data_source: 'manual',
+  col_type: 'text',
+  position: 0,
+  width_px: 145,
 })
 
-// Bulk assign modal
-const showBulk = ref(false)
-const savingBulk = ref(false)
-const bulkForm = reactive({
-  organization: '',
-  location: '',
-  department: '',
-})
-
-// Auto-assign rules modal
+// Auto-Assign Rules Modal
 const showRules = ref(false)
 const savingRule = ref(false)
 const applyingRules = ref(false)
@@ -61,14 +115,24 @@ const ruleForm = reactive({
   department: '',
 })
 
+let resizeState: { col: InventoryColumn; startX: number; startW: number } | null = null
+const isResizing = ref(false)
+const sheetWrapRef = ref<HTMLElement | null>(null)
+const dragColId = ref<string | null>(null)
+const dropIndicator = ref<{ colId: string; side: 'left' | 'right' } | null>(null)
 let offLive: (() => void) | undefined
-let refreshTimer: number | undefined
+let syncTimer: number | undefined
 
 function macList(a: Agent): MacEntry[] {
-  const raw = a.mac_addresses || []
-  return raw
+  const all = (a.mac_addresses || [])
     .map((m) => (typeof m === 'string' ? { mac: m } : m))
     .filter((m) => m && m.mac)
+  // Put physical adapters ahead of virtual VMware/VirtualBox/Hyper-V adapters
+  const isVirt = (m: MacEntry) => {
+    const n = (m.interface || '').toLowerCase()
+    return n.includes('vmware') || n.includes('virtual') || n.includes('vethernet') || n.includes('hyper-v')
+  }
+  return [...all.filter((m) => !isVirt(m)), ...all.filter((m) => isVirt(m))]
 }
 
 function driveList(a: Agent): StorageDrive[] {
@@ -79,166 +143,601 @@ function monitorList(a: Agent): MonitorInfo[] {
   return Array.isArray(a.monitors) ? a.monitors : []
 }
 
-function formatDriveLabel(d: StorageDrive) {
-  const kind = d.kind || d.interface || 'Drive'
-  const size = d.size_bytes ? fmtBytes(d.size_bytes, 0) : ''
-  return [kind, size].filter(Boolean).join(' · ')
+function isAgentSynced(col: InventoryColumn): boolean {
+  return col.data_source.startsWith('agent.') && READONLY_SOURCES.has(col.data_source)
 }
 
-function formatMonitorLabel(m: MonitorInfo) {
-  const name = m.name || 'Display'
-  const port = m.port ? ` (${m.port})` : ''
-  return `${name}${port}`
+function isCellEditable(col: InventoryColumn): boolean {
+  if (!operator.value) return false
+  if (col.col_type === 'readonly') return false
+  return !READONLY_SOURCES.has(col.data_source)
 }
 
-const organizations = computed(() =>
-  Array.from(new Set(computers.value.map((c) => c.organization?.trim()).filter((v): v is string => Boolean(v)))).sort(),
-)
-const locations = computed(() =>
-  Array.from(new Set(computers.value.map((c) => c.location?.trim()).filter((v): v is string => Boolean(v)))).sort(),
-)
-const departments = computed(() =>
-  Array.from(new Set(computers.value.map((c) => c.department?.trim()).filter((v): v is string => Boolean(v)))).sort(),
+function rawCellValue(agent: Agent, col: InventoryColumn, rowIndex: number): string {
+  switch (col.data_source) {
+    case 'auto_no':
+      return String(rowIndex + 1)
+    case 'agent.hostname':
+      return agent.hostname || agent.name || ''
+    case 'agent.mac_address':
+      return macList(agent).map((m) => m.mac).join(', ')
+    case 'agent.monitor':
+      return monitorList(agent)
+        .map((m) => `${m.name || 'Monitor'}${m.port ? ` (${m.port})` : ''}`)
+        .join(', ')
+    case 'agent.ram':
+      return agent.ram_detail || (agent.mem_total ? fmtBytes(agent.mem_total, 0) : '')
+    case 'agent.cpu':
+      return agent.cpu_model || ''
+    case 'agent.gpu':
+      return agent.gpu_model || ''
+    case 'agent.storage': {
+      const drives = driveList(agent)
+      if (drives.length) {
+        return drives
+          .map((d) => `${d.kind || 'Drive'} ${d.size_bytes ? fmtBytes(d.size_bytes, 0) : ''}`.trim())
+          .join(' · ')
+      }
+      return agent.disk_total ? fmtBytes(agent.disk_total, 0) : ''
+    }
+    case 'agent.status':
+      return agent.disabled ? 'Disabled' : agent.online ? 'Online' : 'Offline'
+    case 'agent.location':
+      return agent.location || ''
+    case 'agent.organization':
+      return agent.organization || ''
+    case 'agent.department':
+      return agent.department || ''
+    case 'agent.assigned_user':
+      return agent.assigned_user || ''
+    case 'agent.asset_tag':
+      return agent.asset_tag || ''
+    case 'agent.note':
+      return agent.notes || ''
+    case 'agent.os':
+      return `${agent.os} / ${agent.arch}`
+    case 'agent.version':
+      return agent.version ? `v${agent.version}` : ''
+    default:
+      return agent.custom_fields?.[col.col_key] ?? ''
+  }
+}
+
+function displayCellValue(agent: Agent, col: InventoryColumn, rowIndex: number): string {
+  if (col.data_source === 'agent.mac_address') {
+    const list = macList(agent)
+    if (!list.length) return ''
+    return list.length > 1 ? `${list[0].mac} (+${list.length - 1})` : list[0].mac
+  }
+  const raw = rawCellValue(agent, col, rowIndex)
+  if (!raw) return ''
+  if (col.col_type === 'currency') {
+    const num = Number(raw.replace(/[^0-9.-]/g, ''))
+    if (Number.isFinite(num) && raw.trim() !== '') return money(num, 'USD')
+  }
+  return raw
+}
+
+function tooltipCellValue(agent: Agent, col: InventoryColumn, rowIndex: number): string {
+  if (col.data_source === 'agent.mac_address') {
+    return macList(agent)
+      .map((m) => (m.interface ? `${m.interface}: ${m.mac}` : m.mac))
+      .join('\n')
+  }
+  if (col.data_source === 'agent.storage') {
+    const drives = driveList(agent)
+    if (drives.length) {
+      return drives
+        .map((d) => `${d.kind || 'Drive'} · ${d.model || ''} ${d.size_bytes ? `(${fmtBytes(d.size_bytes, 0)})` : ''}`.trim())
+        .join('\n')
+    }
+  }
+  return rawCellValue(agent, col, rowIndex)
+}
+
+const activeFilterChips = computed(() =>
+  columns.value
+    .filter((c) => (colFilters[c.col_key] || '').trim().length > 0)
+    .map((c) => ({ colKey: c.col_key, label: c.label, value: colFilters[c.col_key].trim() })),
 )
 
-const filtered = computed(() => {
+const filteredRows = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return computers.value.filter((c) => {
-    if (statusFilter.value === 'online' && !(c.online && !c.disabled)) return false
-    if (statusFilter.value === 'offline' && (c.online && !c.disabled)) return false
-    if (orgFilter.value && (c.organization || '') !== orgFilter.value) return false
-    if (locFilter.value && (c.location || '') !== locFilter.value) return false
-    if (deptFilter.value && (c.department || '') !== deptFilter.value) return false
-    if (!q) return true
-    const haystack = [
-      c.name,
-      c.hostname,
-      c.os,
-      c.organization,
-      c.location,
-      c.department,
-      c.assigned_user,
-      c.asset_tag,
-      c.cpu_model,
-      c.ram_detail,
-      c.notes,
-      ...macList(c).map((m) => m.mac),
-      ...driveList(c).map((d) => `${d.kind || ''} ${d.model || ''}`),
-      ...monitorList(c).map((m) => `${m.name || ''} ${m.port || ''}`),
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase()
-    return haystack.includes(q)
+  const cols = columns.value
+
+  let rows = computers.value.filter((agent, idx) => {
+    if (q) {
+      const hit = cols.some((c) => rawCellValue(agent, c, idx).toLowerCase().includes(q))
+      if (!hit) return false
+    }
+    for (const col of cols) {
+      const f = (colFilters[col.col_key] || '').trim().toLowerCase()
+      if (!f) continue
+      if (!rawCellValue(agent, col, idx).toLowerCase().includes(f)) return false
+    }
+    return true
+  })
+
+  if (sortColKey.value) {
+    const col = cols.find((c) => c.col_key === sortColKey.value)
+    if (col) {
+      const dir = sortDir.value === 'asc' ? 1 : -1
+      rows = [...rows].sort((a, b) => {
+        const av = rawCellValue(a, col, 0)
+        const bv = rawCellValue(b, col, 0)
+        if (col.col_type === 'currency' || col.col_type === 'number') {
+          const an = Number(av.replace(/[^0-9.-]/g, ''))
+          const bn = Number(bv.replace(/[^0-9.-]/g, ''))
+          if (Number.isFinite(an) && Number.isFinite(bn)) return (an - bn) * dir
+        }
+        return av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' }) * dir
+      })
+    }
+  }
+  return rows
+})
+
+const totalPrice = computed(() => {
+  const priceCol = columns.value.find((c) => c.col_type === 'currency' || c.col_key === 'price')
+  if (!priceCol) return 0
+  return filteredRows.value.reduce((acc, a, idx) => {
+    const raw = rawCellValue(a, priceCol, idx)
+    const n = Number(raw.replace(/[^0-9.-]/g, ''))
+    return acc + (Number.isFinite(n) ? n : 0)
+  }, 0)
+})
+
+const categoriesCol = computed(() =>
+  columns.value.find(
+    (c) =>
+      c.col_key === 'categories' ||
+      c.label.trim().toLowerCase() === 'categories' ||
+      c.label.trim().toLowerCase() === 'category',
+  ),
+)
+
+function agentCategory(agent: Agent, idx = 0): string {
+  const col = categoriesCol.value
+  const val = col ? rawCellValue(agent, col, idx) : agent.custom_fields?.categories || ''
+  return val.trim()
+}
+
+const totalMonitors = computed(() =>
+  filteredRows.value.reduce((acc, a) => acc + monitorList(a).length, 0),
+)
+
+const totalLaptops = computed(() =>
+  filteredRows.value.filter((a, idx) => agentCategory(a, idx).toLowerCase().includes('laptop')).length,
+)
+
+const categoryBreakdown = computed(() => {
+  const map = new Map<string, { label: string; count: number; uncategorized?: boolean }>()
+  filteredRows.value.forEach((a, idx) => {
+    const raw = agentCategory(a, idx)
+    if (!raw) {
+      const cur = map.get('__none__') || { label: 'Uncategorized', count: 0, uncategorized: true }
+      cur.count += 1
+      map.set('__none__', cur)
+      return
+    }
+    const norm = raw.toLowerCase()
+    const cur = map.get(norm) || { label: raw, count: 0 }
+    cur.count += 1
+    map.set(norm, cur)
+  })
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.uncategorized !== b.uncategorized) return a.uncategorized ? 1 : -1
+    return b.count - a.count || a.label.localeCompare(b.label)
   })
 })
 
-const allVisibleSelected = computed(
-  () => filtered.value.length > 0 && filtered.value.every((c) => selectedIds.value.includes(c.id)),
-)
+const categorySuggestions = computed(() => {
+  const set = new Set<string>(CATEGORY_PRESETS)
+  computers.value.forEach((a, idx) => {
+    const v = agentCategory(a, idx)
+    if (v) set.add(v)
+  })
+  return Array.from(set)
+})
 
-const onlineCount = computed(() => computers.value.filter((c) => c.online && !c.disabled).length)
-const assignedCount = computed(() => computers.value.filter((c) => c.organization || c.location || c.department).length)
-const totalRamBytes = computed(() => computers.value.reduce((acc, c) => acc + (c.mem_total || 0), 0))
-const totalStorageBytes = computed(() => computers.value.reduce((acc, c) => acc + (c.disk_total || 0), 0))
+function isCategoryCol(col: InventoryColumn): boolean {
+  return (
+    col.col_key === 'categories' ||
+    col.label.trim().toLowerCase() === 'categories' ||
+    col.label.trim().toLowerCase() === 'category'
+  )
+}
 
-async function load() {
-  loading.value = true
+function toggleCategoryQuickFilter(label: string) {
+  const col = categoriesCol.value
+  if (!col) return
+  const current = (colFilters[col.col_key] || '').trim().toLowerCase()
+  colFilters[col.col_key] = current === label.toLowerCase() ? '' : label
+}
+
+function applyDataSourcePreset(source: string) {
+  colForm.data_source = source
+  const opt = DATA_SOURCE_OPTIONS.find((o) => o.value === source)
+  if (!opt) return
+  if (!editingCol.value && opt.defaultName) {
+    const prevWasPreset = !colForm.label.trim() || DATA_SOURCE_OPTIONS.some((o) => o.defaultName === colForm.label.trim())
+    if (prevWasPreset) colForm.label = opt.defaultName
+    colForm.width_px = opt.width
+  }
+}
+
+function uniqueValuesForColumn(col: InventoryColumn): string[] {
+  const set = new Set<string>()
+  computers.value.forEach((a, idx) => {
+    const v = rawCellValue(a, col, idx).trim()
+    if (v) set.add(v)
+  })
+  return Array.from(set).sort().slice(0, 8)
+}
+
+async function load(showSpinner = false) {
+  if (showSpinner) initialLoading.value = true
   try {
-    const [agRes, ruleRes] = await Promise.all([
+    const [colRes, agRes, ruleRes] = await Promise.all([
+      api<{ columns: InventoryColumn[] }>('/inventory/columns'),
       api<{ agents: Agent[] }>('/agents'),
       api<{ rules: InventoryAutoRule[] }>('/inventory/rules'),
     ])
+    columns.value = colRes.columns
     computers.value = agRes.agents
     rules.value = ruleRes.rules
   } catch (e: any) {
-    toast(e?.message || 'Failed to load computer inventory', 'error')
+    toast(e?.message || 'Failed to load inventory sheet', 'error')
   } finally {
-    loading.value = false
+    initialLoading.value = false
   }
 }
 
-function toggleSelectAll() {
-  if (allVisibleSelected.value) {
-    selectedIds.value = []
-  } else {
-    selectedIds.value = filtered.value.map((c) => c.id)
+function isEditingCell(agentId: string, colKey: string) {
+  return editing.value?.agentId === agentId && editing.value?.colKey === colKey
+}
+
+function beginEdit(agent: Agent, col: InventoryColumn, rowIdx: number, colIdx: number) {
+  if (!isCellEditable(col)) return
+  if (isEditingCell(agent.id, col.col_key)) return
+  const current = rawCellValue(agent, col, rowIdx)
+  editing.value = { agentId: agent.id, colKey: col.col_key, rowIdx, colIdx, original: current }
+  editDraft.value = current
+}
+
+function cancelEdit() {
+  editing.value = null
+}
+
+async function saveCell(agent: Agent, col: InventoryColumn, value: string) {
+  const trimmed = value.trim()
+  if (col.data_source === 'agent.location') agent.location = trimmed
+  else if (col.data_source === 'agent.note') agent.notes = trimmed
+  else if (col.data_source === 'agent.organization') agent.organization = trimmed
+  else if (col.data_source === 'agent.department') agent.department = trimmed
+  else if (col.data_source === 'agent.assigned_user') agent.assigned_user = trimmed
+  else if (col.data_source === 'agent.asset_tag') agent.asset_tag = trimmed
+  else {
+    agent.custom_fields = { ...(agent.custom_fields || {}), [col.col_key]: trimmed }
   }
-}
 
-function toggleSelect(id: string) {
-  selectedIds.value = selectedIds.value.includes(id)
-    ? selectedIds.value.filter((x) => x !== id)
-    : [...selectedIds.value, id]
-}
-
-function openEdit(c: Agent) {
-  editing.value = c
-  editForm.organization = c.organization || ''
-  editForm.location = c.location || ''
-  editForm.department = c.department || ''
-  editForm.assigned_user = c.assigned_user || ''
-  editForm.asset_tag = c.asset_tag || ''
-  editForm.notes = c.notes || ''
-  showEdit.value = true
-}
-
-async function saveEdit() {
-  if (!editing.value) return
-  savingEdit.value = true
+  saveState.value = 'saving'
   try {
-    await api(`/agents/${editing.value.id}`, {
+    await api('/inventory/cell', {
       method: 'PATCH',
       body: {
-        organization: editForm.organization.trim(),
-        location: editForm.location.trim(),
-        department: editForm.department.trim(),
-        assigned_user: editForm.assigned_user.trim(),
-        asset_tag: editForm.asset_tag.trim(),
-        notes: editForm.notes,
+        agent_id: agent.id,
+        col_key: col.col_key,
+        data_source: col.data_source,
+        value: trimmed,
       },
     })
-    showEdit.value = false
-    toast('Inventory record updated')
-    await load()
+    saveState.value = 'saved'
+    window.setTimeout(() => {
+      if (saveState.value === 'saved') saveState.value = 'idle'
+    }, 1500)
   } catch (e: any) {
-    toast(e?.message || 'Save failed', 'error')
-  } finally {
-    savingEdit.value = false
+    saveState.value = 'idle'
+    toast(e?.message || 'Failed to save cell', 'error')
   }
 }
 
-function openBulkAssign() {
-  bulkForm.organization = ''
-  bulkForm.location = ''
-  bulkForm.department = ''
-  showBulk.value = true
+async function finishEdit(move?: 'down' | 'right') {
+  const active = editing.value
+  if (!active) return
+  const draft = editDraft.value
+  editing.value = null
+
+  const agent = computers.value.find((a) => a.id === active.agentId)
+  const col = columns.value.find((c) => c.col_key === active.colKey)
+  if (agent && col && draft.trim() !== active.original.trim()) {
+    await saveCell(agent, col, draft)
+  }
+
+  if (move === 'down') {
+    const nextRow = filteredRows.value[active.rowIdx + 1]
+    const sameCol = columns.value[active.colIdx]
+    if (nextRow && sameCol && isCellEditable(sameCol)) {
+      beginEdit(nextRow, sameCol, active.rowIdx + 1, active.colIdx)
+    }
+  } else if (move === 'right') {
+    const row = filteredRows.value[active.rowIdx]
+    if (row) {
+      for (let i = active.colIdx + 1; i < columns.value.length; i++) {
+        if (isCellEditable(columns.value[i])) {
+          beginEdit(row, columns.value[i], active.rowIdx, i)
+          break
+        }
+      }
+    }
+  }
 }
 
-async function saveBulkAssign() {
-  if (!selectedIds.value.length) return
-  if (!bulkForm.organization.trim() && !bulkForm.location.trim() && !bulkForm.department.trim()) {
-    toast('Enter at least one field to assign', 'error')
+// Column header dropdown menu
+function openColMenu(col: InventoryColumn, e: MouseEvent) {
+  e.stopPropagation()
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const x = Math.min(rect.left, window.innerWidth - 245)
+  const y = Math.min(rect.bottom + 4, window.innerHeight - 360)
+  menuState.value = { col, x, y }
+}
+
+function closeColMenu() {
+  menuState.value = null
+}
+
+function sortBy(colKey: string, dir: 'asc' | 'desc') {
+  sortColKey.value = colKey
+  sortDir.value = dir
+  closeColMenu()
+}
+
+function setColFilter(colKey: string, value: string) {
+  colFilters[colKey] = value
+}
+
+function clearAllFilters() {
+  search.value = ''
+  sortColKey.value = ''
+  for (const k of Object.keys(colFilters)) colFilters[k] = ''
+}
+
+function openInsertColumn(pos?: number) {
+  closeColMenu()
+  editingCol.value = null
+  colForm.label = ''
+  colForm.data_source = 'manual'
+  colForm.col_type = 'text'
+  colForm.position = pos ?? columns.value.length
+  colForm.width_px = 145
+  showColModal.value = true
+}
+
+function openEditColumn(col: InventoryColumn) {
+  closeColMenu()
+  editingCol.value = col
+  colForm.label = col.label
+  colForm.data_source = col.data_source
+  colForm.col_type = col.col_type
+  colForm.position = col.position
+  colForm.width_px = col.width_px
+  showColModal.value = true
+}
+
+async function saveColumn() {
+  if (!colForm.label.trim()) {
+    toast('Column name is required', 'error')
     return
   }
-  savingBulk.value = true
+  savingCol.value = true
   try {
-    const body: Record<string, any> = { agent_ids: selectedIds.value }
-    if (bulkForm.organization.trim()) body.organization = bulkForm.organization.trim()
-    if (bulkForm.location.trim()) body.location = bulkForm.location.trim()
-    if (bulkForm.department.trim()) body.department = bulkForm.department.trim()
-    await api('/inventory/bulk-assign', { method: 'POST', body })
-    showBulk.value = false
-    selectedIds.value = []
-    toast('Bulk assignment saved')
-    await load()
+    if (editingCol.value) {
+      await api(`/inventory/columns/${editingCol.value.id}`, {
+        method: 'PATCH',
+        body: {
+          label: colForm.label.trim(),
+          data_source: colForm.data_source,
+          col_type: colForm.col_type,
+          width_px: colForm.width_px,
+        },
+      })
+      toast('Column updated')
+    } else {
+      await api('/inventory/columns', {
+        method: 'POST',
+        body: {
+          label: colForm.label.trim(),
+          data_source: colForm.data_source,
+          col_type: colForm.col_type,
+          position: colForm.position,
+          width_px: colForm.width_px,
+        },
+      })
+      toast(`Inserted column "${colForm.label.trim()}"`)
+    }
+    showColModal.value = false
+    await load(false)
   } catch (e: any) {
-    toast(e?.message || 'Bulk assign failed', 'error')
+    toast(e?.message || 'Column save failed', 'error')
   } finally {
-    savingBulk.value = false
+    savingCol.value = false
   }
 }
 
+async function persistColumnOrder(ordered: InventoryColumn[]) {
+  const prev = [...columns.value]
+  ordered.forEach((c, idx) => {
+    c.position = idx
+  })
+  columns.value = ordered
+  saveState.value = 'saving'
+  try {
+    await api('/inventory/columns/reorder', {
+      method: 'POST',
+      body: { column_ids: ordered.map((c) => c.id) },
+    })
+    saveState.value = 'saved'
+    window.setTimeout(() => {
+      if (saveState.value === 'saved') saveState.value = 'idle'
+    }, 1500)
+  } catch (e: any) {
+    columns.value = prev
+    saveState.value = 'idle'
+    toast(e?.message || 'Reorder failed', 'error')
+  }
+}
+
+async function moveColumn(col: InventoryColumn, delta: number) {
+  closeColMenu()
+  const idx = columns.value.findIndex((c) => c.id === col.id)
+  const nextIdx = idx + delta
+  if (idx === -1 || nextIdx < 0 || nextIdx >= columns.value.length) return
+  const list = [...columns.value]
+  const [moved] = list.splice(idx, 1)
+  list.splice(nextIdx, 0, moved)
+  await persistColumnOrder(list)
+}
+
+// Google-Sheets-style direct drag-and-drop column reordering
+function onColDragStart(col: InventoryColumn, e: DragEvent) {
+  if (!operator.value || isResizing.value) {
+    e.preventDefault()
+    return
+  }
+  const target = e.target as HTMLElement | null
+  if (target?.closest('.gsheet-resize, .gsheet-th-menu-btn')) {
+    e.preventDefault()
+    return
+  }
+  closeColMenu()
+  dragColId.value = col.id
+  dropIndicator.value = null
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', col.id)
+  }
+}
+
+function onColDragOver(col: InventoryColumn, e: DragEvent) {
+  if (!dragColId.value) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+
+  // Smoothly auto-scroll horizontally when dragging near viewport edges
+  const wrap = sheetWrapRef.value
+  if (wrap) {
+    const wRect = wrap.getBoundingClientRect()
+    if (e.clientX < wRect.left + 64) wrap.scrollLeft -= 18
+    else if (e.clientX > wRect.right - 64) wrap.scrollLeft += 18
+  }
+
+  if (col.id === dragColId.value) {
+    dropIndicator.value = null
+    return
+  }
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const side: 'left' | 'right' = e.clientX < rect.left + rect.width / 2 ? 'left' : 'right'
+  if (dropIndicator.value?.colId !== col.id || dropIndicator.value?.side !== side) {
+    dropIndicator.value = { colId: col.id, side }
+  }
+}
+
+async function onColDrop(col: InventoryColumn, e: DragEvent) {
+  e.preventDefault()
+  const fromId = dragColId.value || e.dataTransfer?.getData('text/plain') || null
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const side: 'left' | 'right' =
+    dropIndicator.value?.colId === col.id
+      ? dropIndicator.value.side
+      : e.clientX < rect.left + rect.width / 2
+        ? 'left'
+        : 'right'
+
+  dragColId.value = null
+  dropIndicator.value = null
+
+  if (!fromId || fromId === col.id) return
+  const list = [...columns.value]
+  const fromIdx = list.findIndex((c) => c.id === fromId)
+  if (fromIdx === -1) return
+  const [moved] = list.splice(fromIdx, 1)
+  const targetIdx = list.findIndex((c) => c.id === col.id)
+  if (targetIdx === -1) return
+  const insertAt = side === 'right' ? targetIdx + 1 : targetIdx
+  if (insertAt === fromIdx) return
+  list.splice(insertAt, 0, moved)
+  await persistColumnOrder(list)
+}
+
+function onColDragEnd() {
+  dragColId.value = null
+  dropIndicator.value = null
+}
+
+async function removeColumn(col: InventoryColumn) {
+  closeColMenu()
+  if (!confirm(`Delete column "${col.label}" from the sheet?`)) return
+  try {
+    await api(`/inventory/columns/${col.id}`, { method: 'DELETE' })
+    toast(`Deleted column "${col.label}"`)
+    await load(false)
+  } catch (e: any) {
+    toast(e?.message || 'Delete failed', 'error')
+  }
+}
+
+async function resetDefaultColumns() {
+  if (!confirm('Reset columns back to the 16 default columns? Your saved cell values are kept.')) return
+  try {
+    await api('/inventory/columns/reset', { method: 'POST' })
+    toast('Default columns restored')
+    await load(false)
+  } catch (e: any) {
+    toast(e?.message || 'Reset failed', 'error')
+  }
+}
+
+// Column drag-to-resize
+function startResize(col: InventoryColumn, e: MouseEvent) {
+  e.preventDefault()
+  e.stopPropagation()
+  isResizing.value = true
+  resizeState = { col, startX: e.clientX, startW: col.width_px }
+  window.addEventListener('mousemove', onResizeMove)
+  window.addEventListener('mouseup', onResizeEnd)
+}
+
+function onResizeMove(e: MouseEvent) {
+  if (!resizeState) return
+  resizeState.col.width_px = Math.min(520, Math.max(56, resizeState.startW + (e.clientX - resizeState.startX)))
+}
+
+async function onResizeEnd() {
+  window.removeEventListener('mousemove', onResizeMove)
+  window.removeEventListener('mouseup', onResizeEnd)
+  isResizing.value = false
+  if (!resizeState) return
+  const { col } = resizeState
+  resizeState = null
+  if (operator.value) {
+    api(`/inventory/columns/${col.id}`, { method: 'PATCH', body: { width_px: Math.round(col.width_px) } }).catch(() => {})
+  }
+}
+
+function exportCsv() {
+  const cols = columns.value
+  const header = cols.map((c) => `"${c.label.replace(/"/g, '""')}"`).join(',') + '\n'
+  const lines = filteredRows.value
+    .map((agent, idx) =>
+      cols.map((c) => `"${rawCellValue(agent, c, idx).replace(/"/g, '""')}"`).join(','),
+    )
+    .join('\n')
+  const blob = new Blob([header + lines + '\n'], { type: 'text/csv;charset=utf-8' })
+  downloadBlob(blob, `openendpoint-inventory-${new Date().toISOString().slice(0, 10)}.csv`)
+  toast('Inventory exported (CSV)')
+}
+
+// Auto-assign rules
 async function createAutoRule() {
   if (!ruleForm.name.trim() || !ruleForm.match_value.trim()) {
     toast('Rule name and match value are required', 'error')
@@ -246,24 +745,14 @@ async function createAutoRule() {
   }
   savingRule.value = true
   try {
-    await api('/inventory/rules', {
-      method: 'POST',
-      body: {
-        name: ruleForm.name.trim(),
-        match_field: ruleForm.match_field,
-        match_value: ruleForm.match_value.trim(),
-        organization: ruleForm.organization.trim(),
-        location: ruleForm.location.trim(),
-        department: ruleForm.department.trim(),
-      },
-    })
+    await api('/inventory/rules', { method: 'POST', body: { ...ruleForm } })
     ruleForm.name = ''
     ruleForm.match_value = ''
     ruleForm.organization = ''
     ruleForm.location = ''
     ruleForm.department = ''
     toast('Auto-assign rule added')
-    await load()
+    await load(false)
   } catch (e: any) {
     toast(e?.message || 'Failed to add rule', 'error')
   } finally {
@@ -272,22 +761,14 @@ async function createAutoRule() {
 }
 
 async function toggleAutoRule(r: InventoryAutoRule) {
-  try {
-    await api(`/inventory/rules/${r.id}`, { method: 'PATCH', body: { enabled: !r.enabled } })
-    r.enabled = !r.enabled
-  } catch (e: any) {
-    toast(e?.message || 'Update failed', 'error')
-  }
+  await api(`/inventory/rules/${r.id}`, { method: 'PATCH', body: { enabled: !r.enabled } })
+  r.enabled = !r.enabled
 }
 
 async function deleteAutoRule(r: InventoryAutoRule) {
-  try {
-    await api(`/inventory/rules/${r.id}`, { method: 'DELETE' })
-    toast('Rule deleted')
-    await load()
-  } catch (e: any) {
-    toast(e?.message || 'Delete failed', 'error')
-  }
+  await api(`/inventory/rules/${r.id}`, { method: 'DELETE' })
+  toast('Rule deleted')
+  await load(false)
 }
 
 async function applyAutoRulesNow() {
@@ -297,8 +778,8 @@ async function applyAutoRulesNow() {
       method: 'POST',
       body: { overwrite: false },
     })
-    toast(`Auto-assign rules applied (${res.updated} computer${res.updated === 1 ? '' : 's'} updated)`)
-    await load()
+    toast(`Auto-assign rules applied (${res.updated} updated)`)
+    await load(false)
   } catch (e: any) {
     toast(e?.message || 'Apply failed', 'error')
   } finally {
@@ -306,63 +787,31 @@ async function applyAutoRulesNow() {
   }
 }
 
-function clearFilters() {
-  search.value = ''
-  orgFilter.value = ''
-  locFilter.value = ''
-  deptFilter.value = ''
-  statusFilter.value = 'all'
-}
-
-function exportCsv() {
-  const header =
-    'name,hostname,os,arch,organization,location,department,assigned_user,asset_tag,mac_addresses,cpu,ram,storage_drives,monitors,status,notes\n'
-  const rows = filtered.value
-    .map((c) =>
-      [
-        c.name,
-        c.hostname,
-        c.os,
-        c.arch,
-        c.organization || '',
-        c.location || '',
-        c.department || '',
-        c.assigned_user || '',
-        c.asset_tag || '',
-        macList(c).map((m) => m.mac).join('; '),
-        c.cpu_model || '',
-        c.ram_detail || (c.mem_total ? fmtBytes(c.mem_total, 0) : ''),
-        driveList(c).length
-          ? driveList(c).map((d) => `${d.kind || 'Drive'} ${d.model || ''} ${d.size_bytes ? fmtBytes(d.size_bytes, 0) : ''}`.trim()).join('; ')
-          : c.disk_total
-            ? fmtBytes(c.disk_total, 0)
-            : '',
-        monitorList(c).map(formatMonitorLabel).join('; '),
-        c.disabled ? 'disabled' : c.online ? 'online' : 'offline',
-        c.notes || '',
-      ]
-        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
-        .join(','),
-    )
-    .join('\n')
-  const blob = new Blob([header + rows + '\n'], { type: 'text/csv;charset=utf-8' })
-  downloadBlob(blob, `openendpoint-inventory-${new Date().toISOString().slice(0, 10)}.csv`)
-  toast('Inventory exported (CSV)')
-}
-
 onMounted(() => {
-  load()
+  load(true)
+  window.addEventListener('click', closeColMenu)
   offLive = onLive((event) => {
-    if (['agent_seen', 'agent_enrolled', 'agent_updated', 'agent_deleted'].includes(event.type)) {
-      clearTimeout(refreshTimer)
-      refreshTimer = window.setTimeout(load, 1500)
+    // Update online indicator quietly in-place without flickering or interrupting edits
+    if (event.type === 'agent_seen' && event.agent_id) {
+      const target = computers.value.find((a) => a.id === event.agent_id)
+      if (target) {
+        target.online = !target.disabled
+        target.last_seen = Date.now()
+      }
+      return
+    }
+    if (['agent_enrolled', 'agent_deleted', 'inventory_columns_changed'].includes(event.type)) {
+      if (editing.value) return
+      clearTimeout(syncTimer)
+      syncTimer = window.setTimeout(() => load(false), 1200)
     }
   })
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('click', closeColMenu)
   offLive?.()
-  clearTimeout(refreshTimer)
+  clearTimeout(syncTimer)
 })
 </script>
 
@@ -371,313 +820,359 @@ onBeforeUnmount(() => {
     <div class="page-head">
       <div>
         <h1 class="page-title">Computer Inventory</h1>
-        <p class="page-sub">Hardware specs synced from endpoints alongside Organization, Location, and Department records.</p>
+        <p class="page-sub">Click any editable cell to type directly. Drag any column header to move it left or right, or use <strong>▾</strong> to filter, sort, insert, or delete columns.</p>
       </div>
       <div class="page-actions">
         <button class="btn" @click="showRules = true">
-          <Icon name="sliders" :size="15" /> Auto-Assign Rules
-          <span v-if="rules.length" class="badge badge-neutral" style="margin-left: 2px">{{ rules.length }}</span>
+          <Icon name="sliders" :size="15" /> Auto-Assign
         </button>
-        <button class="btn" @click="load"><Icon name="refresh" :size="15" /> Refresh</button>
-        <button class="btn btn-primary" :disabled="!filtered.length" @click="exportCsv">
+        <button class="btn" @click="load(false)"><Icon name="refresh" :size="15" /> Refresh</button>
+        <button class="btn btn-primary" :disabled="!filteredRows.length" @click="exportCsv">
           <Icon name="download" :size="15" /> Export CSV
         </button>
       </div>
     </div>
 
-    <div class="grid cols-4 mb">
-      <StatCard
-        label="Computers"
-        :value="String(computers.length)"
-        icon="box"
-        :hint="`${onlineCount} online · ${computers.length - onlineCount} offline`"
-      />
-      <StatCard
-        label="Assigned Assets"
-        :value="`${assignedCount} / ${computers.length}`"
-        icon="servers"
-        :hint="`${organizations.length} orgs · ${departments.length} depts`"
-      />
-      <StatCard
-        label="Total RAM"
-        :value="totalRamBytes ? fmtBytes(totalRamBytes, 0) : '—'"
-        icon="memory"
-        hint="Across enrolled endpoints"
-      />
-      <StatCard
-        label="Total Storage"
-        :value="totalStorageBytes ? fmtBytes(totalStorageBytes, 0) : '—'"
-        icon="database"
-        hint="HDD / SSD / M.2 capacity"
-      />
-    </div>
-
-    <div class="card flush">
-      <div class="card-head" style="padding-bottom: 14px">
-        <div class="toolbar" style="width: 100%">
-          <div class="search-box">
-            <Icon name="search" />
-            <input v-model="search" class="input" placeholder="Search hostname, MAC, CPU, monitor, org, dept…" />
-          </div>
-          <select v-model="orgFilter" class="select" style="width: 150px">
-            <option value="">All organizations</option>
-            <option v-for="o in organizations" :key="o" :value="o">{{ o }}</option>
-          </select>
-          <select v-model="locFilter" class="select" style="width: 140px">
-            <option value="">All locations</option>
-            <option v-for="l in locations" :key="l" :value="l">{{ l }}</option>
-          </select>
-          <select v-model="deptFilter" class="select" style="width: 145px">
-            <option value="">All departments</option>
-            <option v-for="d in departments" :key="d" :value="d">{{ d }}</option>
-          </select>
-          <select v-model="statusFilter" class="select" style="width: 120px">
-            <option value="all">All status</option>
-            <option value="online">Online</option>
-            <option value="offline">Offline</option>
-          </select>
-          <button
-            v-if="search || orgFilter || locFilter || deptFilter || statusFilter !== 'all'"
-            class="btn btn-sm"
-            @click="clearFilters"
-          >
-            <Icon name="x" :size="13" /> Clear
-          </button>
-          <button
-            v-if="operator && selectedIds.length"
-            class="btn btn-sm btn-primary"
-            style="margin-left: auto"
-            @click="openBulkAssign"
-          >
-            Assign Org / Loc / Dept ({{ selectedIds.length }})
-          </button>
-          <span v-else class="faint" style="font-size: 12px; margin-left: auto">{{ filtered.length }} computers</span>
+    <!-- Clean Inventory Totals Summary Strip -->
+    <div class="gsheet-summary">
+      <div class="gsheet-stat">
+        <span class="gsheet-stat-label"><Icon name="servers" :size="13" /> Total Computers</span>
+        <div class="gsheet-stat-val">
+          <span>{{ filteredRows.length }}</span>
+          <span v-if="filteredRows.length !== computers.length" class="gsheet-stat-sub">of {{ computers.length }}</span>
         </div>
       </div>
 
-      <div class="table-wrap">
-        <table class="data sheet-table">
+      <div class="gsheet-stat">
+        <span class="gsheet-stat-label"><Icon name="monitor" :size="13" /> Total Monitors</span>
+        <div class="gsheet-stat-val">
+          <span>{{ totalMonitors }}</span>
+          <span class="gsheet-stat-sub">connected</span>
+        </div>
+      </div>
+
+      <div
+        class="gsheet-stat"
+        :class="{
+          clickable: Boolean(categoriesCol),
+          active: Boolean(categoriesCol && (colFilters[categoriesCol.col_key] || '').trim().toLowerCase() === 'laptop'),
+        }"
+        :title="categoriesCol ? 'Click to filter Laptops from Categories' : undefined"
+        @click="toggleCategoryQuickFilter('Laptop')"
+      >
+        <span class="gsheet-stat-label"><Icon name="laptop" :size="13" /> Total Laptops</span>
+        <div class="gsheet-stat-val">
+          <span>{{ totalLaptops }}</span>
+          <span class="gsheet-stat-sub">by category</span>
+        </div>
+      </div>
+
+      <div class="gsheet-cat-card">
+        <span class="gsheet-stat-label">Total by Categories</span>
+        <div v-if="categoryBreakdown.length" class="gsheet-cat-pills">
+          <button
+            v-for="cat in categoryBreakdown"
+            :key="cat.label"
+            class="gsheet-cat-pill"
+            :class="{
+              active: Boolean(
+                !cat.uncategorized &&
+                  categoriesCol &&
+                  (colFilters[categoriesCol.col_key] || '').trim().toLowerCase() === cat.label.toLowerCase(),
+              ),
+            }"
+            :disabled="cat.uncategorized || !categoriesCol"
+            @click="!cat.uncategorized && toggleCategoryQuickFilter(cat.label)"
+          >
+            <span>{{ cat.label }}</span>
+            <span class="gsheet-cat-count">{{ cat.count }}</span>
+          </button>
+        </div>
+        <span v-else class="faint" style="font-size: 12px">No computers yet</span>
+      </div>
+    </div>
+
+    <div class="gsheet-shell">
+      <!-- Clean Single-Row Sheet Toolbar -->
+      <div class="gsheet-toolbar">
+        <div class="search-box" style="min-width: 220px; flex: 0 1 320px">
+          <Icon name="search" />
+          <input v-model="search" class="input" placeholder="Search any column…" />
+        </div>
+
+        <button v-if="search || activeFilterChips.length || sortColKey" class="btn btn-sm" @click="clearAllFilters">
+          <Icon name="x" :size="13" /> Clear filters
+        </button>
+
+        <div style="margin-left: auto" class="inline wrap">
+          <span v-if="saveState === 'saving'" class="faint" style="font-size: 11.5px">Saving…</span>
+          <span v-else-if="saveState === 'saved'" style="font-size: 11.5px; color: var(--accent-ink); font-weight: 600">Saved ✓</span>
+
+          <button v-if="operator" class="btn btn-sm btn-primary" @click="openInsertColumn()">
+            <Icon name="plus" :size="13" /> Insert Column
+          </button>
+          <button v-if="operator" class="btn btn-sm" title="Restore the 16 default columns" @click="resetDefaultColumns">
+            Reset Columns
+          </button>
+        </div>
+      </div>
+
+      <!-- Active Column Filter Chips (only visible when filters are active!) -->
+      <div v-if="activeFilterChips.length" class="gsheet-active-filters">
+        <span class="faint">Filtered by:</span>
+        <button
+          v-for="chip in activeFilterChips"
+          :key="chip.colKey"
+          class="chip active"
+          @click="setColFilter(chip.colKey, '')"
+        >
+          <span>{{ chip.label }}: {{ chip.value }}</span>
+          <Icon name="x" :size="11" />
+        </button>
+      </div>
+
+      <!-- Clean Spreadsheet Grid -->
+      <div ref="sheetWrapRef" class="gsheet-wrap">
+        <div v-if="initialLoading" class="loading-page">
+          <span class="spinner" style="width: 24px; height: 24px"></span> Loading inventory…
+        </div>
+
+        <table v-else class="gsheet-table">
           <thead>
             <tr>
-              <th v-if="operator" style="width: 34px">
-                <input type="checkbox" :checked="allVisibleSelected" @change="toggleSelectAll" />
+              <th
+                v-for="(col, colIdx) in columns"
+                :key="col.id"
+                :draggable="operator && !isResizing"
+                :class="{
+                  'sticky-col': colIdx === 0,
+                  'col-dragging': dragColId === col.id,
+                  'col-drop-left': dropIndicator?.colId === col.id && dropIndicator.side === 'left',
+                  'col-drop-right': dropIndicator?.colId === col.id && dropIndicator.side === 'right',
+                }"
+                :style="{ width: col.width_px + 'px', minWidth: col.width_px + 'px', maxWidth: col.width_px + 'px' }"
+                @dragstart="onColDragStart(col, $event)"
+                @dragover="onColDragOver(col, $event)"
+                @drop="onColDrop(col, $event)"
+                @dragend="onColDragEnd"
+              >
+                <div class="gsheet-th-inner" :class="{ draggable: operator }" :title="operator ? `${col.label} — drag to reorder` : col.label">
+                  <span v-if="isAgentSynced(col)" class="gsheet-sync-dot" title="Synced automatically from agent"></span>
+                  <span class="gsheet-th-title">{{ col.label }}</span>
+                  <span v-if="sortColKey === col.col_key" style="font-size: 10px; color: var(--primary-ink)">
+                    {{ sortDir === 'asc' ? '▲' : '▼' }}
+                  </span>
+                  <button
+                    class="gsheet-th-menu-btn"
+                    :class="{ filtered: Boolean((colFilters[col.col_key] || '').trim()) }"
+                    draggable="false"
+                    title="Filter, sort, insert, or delete column"
+                    @click="openColMenu(col, $event)"
+                  >▾</button>
+                  <div class="gsheet-resize" draggable="false" @mousedown="startResize(col, $event)"></div>
+                </div>
               </th>
-              <th>Hostname</th>
-              <th>Organization / Location / Dept</th>
-              <th>MAC Address</th>
-              <th>CPU &amp; RAM</th>
-              <th>Storage (HDD / SSD / M.2)</th>
-              <th>Monitors (HDMI / DP / VGA)</th>
-              <th class="right">Actions</th>
             </tr>
           </thead>
+
           <tbody>
-            <tr v-if="loading">
-              <td :colspan="operator ? 8 : 7"><div class="empty"><span class="spinner"></span> Loading inventory…</div></td>
-            </tr>
-            <tr v-else-if="!computers.length">
-              <td :colspan="operator ? 8 : 7">
+            <tr v-if="!filteredRows.length">
+              <td :colspan="Math.max(1, columns.length)">
                 <div class="empty">
                   <Icon name="box" />
-                  <div style="font-weight: 600; color: var(--text)">No computers enrolled yet</div>
-                  <p style="max-width: 480px; margin: 6px auto 14px">
-                    When endpoints enroll and sync, hostname, MAC address, CPU, RAM, HDD/SSD/M.2 drives, and connected monitors (HDMI/DP/VGA) populate automatically. You can pre-configure <strong>Auto-Assign Rules</strong> for Organization, Location, and Department right now.
-                  </p>
-                  <div class="inline" style="justify-content: center; gap: 8px">
-                    <button class="btn btn-sm" @click="showRules = true">Configure Auto-Assign Rules</button>
-                    <RouterLink to="/endpoints" class="btn btn-primary btn-sm">Deploy Endpoint</RouterLink>
+                  <div style="font-weight: 600; color: var(--text)">
+                    {{ computers.length ? 'No computers match your filter' : 'No computers enrolled yet' }}
                   </div>
+                  <RouterLink v-if="!computers.length" to="/endpoints" class="btn btn-primary btn-sm mt-sm">Deploy Endpoint</RouterLink>
                 </div>
               </td>
             </tr>
-            <tr v-else-if="!filtered.length">
-              <td :colspan="operator ? 8 : 7"><div class="empty">No computers match your filters.</div></td>
-            </tr>
-            <tr v-for="c in filtered" :key="c.id">
-              <td v-if="operator">
-                <input type="checkbox" :checked="selectedIds.includes(c.id)" @change="toggleSelect(c.id)" />
-              </td>
 
-              <!-- Hostname -->
-              <td>
-                <RouterLink :to="`/tools/hardware/${c.id}`" class="agent-cell" style="min-width: 0">
-                  <div class="agent-avatar">{{ initials(c.name) }}</div>
-                  <div style="min-width: 0">
-                    <div class="cell-main truncate">
-                      <span class="status-dot" :class="{ online: c.online && !c.disabled }" style="margin-right: 5px"></span>
-                      {{ c.hostname || c.name }}
-                    </div>
-                    <div class="cell-sub">
-                      <span v-if="c.name !== c.hostname">{{ c.name }} · </span>
-                      <span style="text-transform: capitalize">{{ c.os }}</span> / {{ c.arch }}
-                      <span v-if="c.asset_tag"> · #{{ c.asset_tag }}</span>
-                    </div>
-                  </div>
-                </RouterLink>
-              </td>
+            <tr v-for="(agent, rowIdx) in filteredRows" :key="agent.id">
+              <td
+                v-for="(col, colIdx) in columns"
+                :key="`${agent.id}-${col.id}`"
+                :class="{
+                  'sticky-col': colIdx === 0,
+                  editing: isEditingCell(agent.id, col.col_key),
+                  'col-drop-left': dropIndicator?.colId === col.id && dropIndicator.side === 'left',
+                  'col-drop-right': dropIndicator?.colId === col.id && dropIndicator.side === 'right',
+                }"
+                :style="{ width: col.width_px + 'px', maxWidth: col.width_px + 'px' }"
+                @dragover="onColDragOver(col, $event)"
+                @drop="onColDrop(col, $event)"
+              >
+                <!-- Direct Inline Input (1-click edit, reliable v-focus, zero click-bubble race!) -->
+                <input
+                  v-if="isEditingCell(agent.id, col.col_key)"
+                  v-focus
+                  v-model="editDraft"
+                  :type="col.col_type === 'date' ? 'date' : 'text'"
+                  :list="isCategoryCol(col) ? 'oe-category-options' : undefined"
+                  class="gsheet-cell-input"
+                  @click.stop
+                  @blur="finishEdit()"
+                  @keydown.enter.prevent="finishEdit('down')"
+                  @keydown.tab.prevent="finishEdit('right')"
+                  @keydown.esc.prevent="cancelEdit()"
+                />
 
-              <!-- Organization / Location / Department -->
-              <td>
-                <div v-if="c.organization || c.location || c.department" class="inline wrap" style="gap: 4px">
-                  <span v-if="c.organization" class="badge badge-info">{{ c.organization }}</span>
-                  <span v-if="c.location" class="badge badge-neutral">{{ c.location }}</span>
-                  <span v-if="c.department" class="badge badge-good">{{ c.department }}</span>
+                <!-- Cell Value -->
+                <div
+                  v-else
+                  class="gsheet-td-cell"
+                  :class="{
+                    editable: isCellEditable(col),
+                    mono: ['auto_no', 'agent.mac_address', 'agent.ram'].includes(col.data_source) || col.col_type === 'currency' || col.col_type === 'date',
+                  }"
+                  :title="tooltipCellValue(agent, col, rowIdx)"
+                  @click="beginEdit(agent, col, rowIdx, colIdx)"
+                >
+                  <template v-if="col.data_source === 'agent.status'">
+                    <span class="badge" :class="agent.disabled ? 'badge-neutral' : agent.online ? 'badge-good' : 'badge-warning'">
+                      <span class="status-dot" :class="{ online: agent.online && !agent.disabled }"></span>
+                      {{ agent.disabled ? 'Disabled' : agent.online ? 'Online' : 'Offline' }}
+                    </span>
+                  </template>
+                  <template v-else-if="col.data_source === 'agent.hostname'">
+                    <RouterLink
+                      :to="`/tools/hardware/${agent.id}`"
+                      style="color: var(--primary-ink); font-weight: 600; overflow: hidden; text-overflow: ellipsis"
+                      @click.stop
+                    >
+                      {{ displayCellValue(agent, col, rowIdx) }}
+                    </RouterLink>
+                  </template>
+                  <template v-else>
+                    <span v-if="displayCellValue(agent, col, rowIdx)" style="overflow: hidden; text-overflow: ellipsis">
+                      {{ displayCellValue(agent, col, rowIdx) }}
+                    </span>
+                    <span v-else-if="isCellEditable(col)" class="faint" style="opacity: 0.35">—</span>
+                  </template>
                 </div>
-                <span v-else class="faint" style="font-size: 12px">Unassigned</span>
-                <div v-if="c.assigned_user" class="cell-sub">User: {{ c.assigned_user }}</div>
-              </td>
-
-              <!-- MAC Address -->
-              <td class="mono">
-                <template v-if="macList(c).length">
-                  <div style="font-size: 12px">{{ macList(c)[0].mac }}</div>
-                  <div v-if="macList(c).length > 1" class="cell-sub">+{{ macList(c).length - 1 }} more NIC</div>
-                </template>
-                <span v-else class="faint">—</span>
-              </td>
-
-              <!-- CPU & RAM -->
-              <td>
-                <div class="cell-main" style="font-size: 12.5px; max-width: 220px">
-                  <div class="truncate" :title="c.cpu_model || ''">{{ c.cpu_model || 'Awaiting sync' }}</div>
-                </div>
-                <div class="cell-sub mono">
-                  RAM: {{ c.ram_detail || (c.mem_total ? fmtBytes(c.mem_total, 0) : '—') }}
-                </div>
-              </td>
-
-              <!-- Storage (HDD / SSD / M.2) -->
-              <td>
-                <div v-if="driveList(c).length" class="inline wrap" style="gap: 4px">
-                  <span v-for="(d, idx) in driveList(c).slice(0, 3)" :key="idx" class="badge badge-neutral mono" :title="d.model || ''">
-                    {{ formatDriveLabel(d) }}
-                  </span>
-                  <span v-if="driveList(c).length > 3" class="faint" style="font-size: 11px">+{{ driveList(c).length - 3 }}</span>
-                </div>
-                <span v-else-if="c.disk_total" class="mono faint" style="font-size: 12px">{{ fmtBytes(c.disk_total, 0) }}</span>
-                <span v-else class="faint">—</span>
-              </td>
-
-              <!-- Monitors (HDMI / VGA / DP) -->
-              <td>
-                <div v-if="monitorList(c).length" class="inline wrap" style="gap: 4px">
-                  <span v-for="(m, idx) in monitorList(c).slice(0, 2)" :key="idx" class="badge badge-neutral" :title="m.resolution || ''">
-                    {{ formatMonitorLabel(m) }}
-                  </span>
-                  <span v-if="monitorList(c).length > 2" class="faint" style="font-size: 11px">+{{ monitorList(c).length - 2 }}</span>
-                </div>
-                <span v-else class="faint">—</span>
-              </td>
-
-              <!-- Actions -->
-              <td class="right nowrap">
-                <button v-if="operator" class="btn btn-sm" @click="openEdit(c)">
-                  <Icon name="edit" :size="13" /> Edit
-                </button>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
+
+      <!-- Clean Bottom Summary Bar -->
+      <div class="gsheet-footer">
+        <div class="inline wrap" style="gap: 14px">
+          <span><strong>{{ filteredRows.length }}</strong> of {{ computers.length }} computers</span>
+          <span><strong>{{ columns.length }}</strong> columns</span>
+          <span v-if="totalPrice > 0" class="mono">Total Price: <strong style="color: var(--text)">{{ money(totalPrice, 'USD') }}</strong></span>
+        </div>
+        <div class="inline wrap" style="gap: 12px">
+          <span class="inline" style="gap: 5px"><span class="gsheet-sync-dot"></span> Synced from agent</span>
+          <span>Drag column headers to reorder · Click any editable cell to edit · Enter / Tab to move</span>
+        </div>
+      </div>
     </div>
 
-    <!-- Datalists for fast consistent entry -->
-    <datalist id="inv-orgs"><option v-for="o in organizations" :key="o" :value="o" /></datalist>
-    <datalist id="inv-locs"><option v-for="l in locations" :key="l" :value="l" /></datalist>
-    <datalist id="inv-depts"><option v-for="d in departments" :key="d" :value="d" /></datalist>
-
-    <!-- Edit Single Asset Modal -->
-    <Modal
-      :open="showEdit"
-      :title="editing ? `Asset details · ${editing.hostname || editing.name}` : 'Asset details'"
-      subtitle="Assign Organization, Location, and Department or view synced hardware specs."
-      width="580px"
-      @close="showEdit = false"
+    <!-- Google-Sheets-Style Column Dropdown Menu (Filter + Sort + Insert/Move/Delete) -->
+    <div
+      v-if="menuState"
+      class="gsheet-col-menu"
+      :style="{ left: menuState.x + 'px', top: menuState.y + 'px' }"
+      @click.stop
     >
-      <div v-if="editing" class="form-grid">
-        <div class="form-row-3">
-          <div class="field">
-            <label class="label">Organization</label>
-            <input v-model="editForm.organization" list="inv-orgs" class="input" placeholder="e.g. Acme Corp" />
+      <div v-if="menuState.col.data_source !== 'auto_no'" class="gsheet-col-filter-box">
+        <input
+          :value="colFilters[menuState.col.col_key] || ''"
+          :placeholder="`Filter ${menuState.col.label}…`"
+          @input="setColFilter(menuState.col.col_key, ($event.target as HTMLInputElement).value)"
+          @keydown.enter="closeColMenu"
+        />
+        <div v-if="uniqueValuesForColumn(menuState.col).length" class="inline wrap" style="gap: 4px">
+          <button
+            v-for="val in uniqueValuesForColumn(menuState.col)"
+            :key="val"
+            class="chip"
+            style="padding: 2px 7px; font-size: 11px"
+            :class="{ active: (colFilters[menuState.col.col_key] || '') === val }"
+            @click="setColFilter(menuState.col.col_key, (colFilters[menuState.col.col_key] || '') === val ? '' : val); closeColMenu()"
+          >
+            {{ val.length > 20 ? val.slice(0, 20) + '…' : val }}
+          </button>
+        </div>
+      </div>
+      <div v-if="menuState.col.data_source !== 'auto_no'" class="menu-sep"></div>
+
+      <button @click="sortBy(menuState.col.col_key, 'asc')"><span>Sort A → Z</span><span class="faint">▲</span></button>
+      <button @click="sortBy(menuState.col.col_key, 'desc')"><span>Sort Z → A</span><span class="faint">▼</span></button>
+
+      <template v-if="operator">
+        <div class="menu-sep"></div>
+        <button @click="openInsertColumn(menuState.col.position)"><span>+ Insert column left</span></button>
+        <button @click="openInsertColumn(menuState.col.position + 1)"><span>+ Insert column right</span></button>
+        <button @click="openEditColumn(menuState.col)"><span>Rename / Data source…</span></button>
+        <div class="menu-sep"></div>
+        <button :disabled="menuState.col.position === 0" @click="moveColumn(menuState.col, -1)"><span>← Move left</span></button>
+        <button :disabled="menuState.col.position >= columns.length - 1" @click="moveColumn(menuState.col, 1)"><span>→ Move right</span></button>
+        <div class="menu-sep"></div>
+        <button class="danger" @click="removeColumn(menuState.col)"><span>Delete column</span></button>
+      </template>
+    </div>
+
+    <datalist id="oe-category-options">
+      <option v-for="opt in categorySuggestions" :key="opt" :value="opt" />
+    </datalist>
+
+    <!-- Insert / Edit Column Modal -->
+    <Modal
+      :open="showColModal"
+      :title="editingCol ? `Edit column · ${editingCol.label}` : 'Insert Column'"
+      subtitle="Name the column and pick whether it is manual or automatically synced from the agent."
+      width="480px"
+      @close="showColModal = false"
+    >
+      <div class="form-grid">
+        <div v-if="!editingCol" class="field">
+          <label class="label">Quick insert from agent</label>
+          <div class="inline wrap" style="gap: 6px">
+            <button
+              v-for="src in QUICK_INSERT_SOURCES"
+              :key="src"
+              type="button"
+              class="chip"
+              :class="{ active: colForm.data_source === src }"
+              @click="applyDataSourcePreset(src)"
+            >
+              + {{ DATA_SOURCE_OPTIONS.find((o) => o.value === src)?.defaultName }}
+            </button>
           </div>
-          <div class="field">
-            <label class="label">Location</label>
-            <input v-model="editForm.location" list="inv-locs" class="input" placeholder="e.g. HQ Floor 2" />
-          </div>
-          <div class="field">
-            <label class="label">Department</label>
-            <input v-model="editForm.department" list="inv-depts" class="input" placeholder="e.g. Finance" />
-          </div>
+        </div>
+        <div class="field">
+          <label class="label">Column name</label>
+          <input v-model="colForm.label" class="input" placeholder="e.g. GPU, Serial Number, Warranty…" />
+        </div>
+        <div class="field">
+          <label class="label">Data source</label>
+          <select :value="colForm.data_source" class="select" @change="applyDataSourcePreset(($event.target as HTMLSelectElement).value)">
+            <option v-for="opt in DATA_SOURCE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+          </select>
         </div>
         <div class="form-row">
           <div class="field">
-            <label class="label">Assigned user (optional)</label>
-            <input v-model="editForm.assigned_user" class="input" placeholder="Employee name" />
+            <label class="label">Format</label>
+            <select v-model="colForm.col_type" class="select">
+              <option value="text">Text</option>
+              <option value="date">Date</option>
+              <option value="currency">Price / Currency</option>
+              <option value="number">Number</option>
+            </select>
           </div>
           <div class="field">
-            <label class="label">Asset tag (optional)</label>
-            <input v-model="editForm.asset_tag" class="input mono" placeholder="e.g. IT-0042" />
+            <label class="label">Width (px)</label>
+            <input v-model.number="colForm.width_px" type="number" min="56" max="520" class="input mono" />
           </div>
-        </div>
-        <div class="field">
-          <label class="label">Notes</label>
-          <textarea v-model="editForm.notes" class="input" rows="2" placeholder="Purchase date, warranty, desk number…"></textarea>
-        </div>
-
-        <div class="divider"></div>
-        <div>
-          <div class="between mb" style="margin-bottom: 8px">
-            <span class="label" style="margin: 0">Synced Hardware Info</span>
-            <span class="faint" style="font-size: 11px">
-              {{ editing.inventory_synced_at ? `Synced ${relative(editing.inventory_synced_at)} (${fmtDateTime(editing.inventory_synced_at)})` : 'Waiting for agent hardware sync' }}
-            </span>
-          </div>
-          <dl class="kv" style="grid-template-columns: 140px 1fr">
-            <dt>CPU</dt><dd>{{ editing.cpu_model || '—' }}</dd>
-            <dt>RAM</dt><dd>{{ editing.ram_detail || (editing.mem_total ? fmtBytes(editing.mem_total, 0) : '—') }}</dd>
-            <dt>MAC Addresses</dt>
-            <dd class="mono">{{ macList(editing).length ? macList(editing).map((m) => m.interface ? `${m.interface}: ${m.mac}` : m.mac).join(', ') : '—' }}</dd>
-            <dt>Storage Drives</dt>
-            <dd>{{ driveList(editing).length ? driveList(editing).map((d) => `${d.kind || 'Drive'} · ${d.model || ''} ${d.size_bytes ? `(${fmtBytes(d.size_bytes, 0)})` : ''}`).join('; ') : (editing.disk_total ? fmtBytes(editing.disk_total, 0) : '—') }}</dd>
-            <dt>Monitors</dt>
-            <dd>{{ monitorList(editing).length ? monitorList(editing).map((m) => `${formatMonitorLabel(m)}${m.resolution ? ` ${m.resolution}` : ''}`).join('; ') : '—' }}</dd>
-          </dl>
         </div>
       </div>
       <template #footer>
-        <button class="btn" @click="showEdit = false">Cancel</button>
-        <button class="btn btn-primary" :disabled="savingEdit" @click="saveEdit">
-          {{ savingEdit ? 'Saving…' : 'Save Asset' }}
-        </button>
-      </template>
-    </Modal>
-
-    <!-- Bulk Assign Modal -->
-    <Modal
-      :open="showBulk"
-      :title="`Bulk assign (${selectedIds.length} computers)`"
-      subtitle="Leave any field blank to keep its current value on each computer."
-      width="480px"
-      @close="showBulk = false"
-    >
-      <div class="form-grid">
-        <div class="field">
-          <label class="label">Organization</label>
-          <input v-model="bulkForm.organization" list="inv-orgs" class="input" placeholder="e.g. Acme Corp" />
-        </div>
-        <div class="field">
-          <label class="label">Location</label>
-          <input v-model="bulkForm.location" list="inv-locs" class="input" placeholder="e.g. Building A" />
-        </div>
-        <div class="field">
-          <label class="label">Department</label>
-          <input v-model="bulkForm.department" list="inv-depts" class="input" placeholder="e.g. Engineering" />
-        </div>
-      </div>
-      <template #footer>
-        <button class="btn" @click="showBulk = false">Cancel</button>
-        <button class="btn btn-primary" :disabled="savingBulk" @click="saveBulkAssign">
-          {{ savingBulk ? 'Saving…' : 'Apply to Selected' }}
+        <button class="btn" @click="showColModal = false">Cancel</button>
+        <button class="btn btn-primary" :disabled="savingCol" @click="saveColumn">
+          {{ savingCol ? 'Saving…' : editingCol ? 'Save Column' : 'Insert Column' }}
         </button>
       </template>
     </Modal>
@@ -686,7 +1181,7 @@ onBeforeUnmount(() => {
     <Modal
       :open="showRules"
       title="Inventory Auto-Assign Rules"
-      subtitle="Automatically set Organization, Location, and Department when computers enroll or sync."
+      subtitle="Automatically populate Organization, Location, and Department when computers enroll or sync."
       width="680px"
       @close="showRules = false"
     >
@@ -694,56 +1189,35 @@ onBeforeUnmount(() => {
         <div v-if="operator" class="card" style="padding: 14px; background: var(--surface-2)">
           <div class="form-grid" style="gap: 10px">
             <div class="form-row-3">
-              <div class="field">
-                <label class="label">Rule name</label>
-                <input v-model="ruleForm.name" class="input" placeholder="e.g. Finance PCs" />
-              </div>
+              <div class="field"><label class="label">Rule name</label><input v-model="ruleForm.name" class="input" placeholder="e.g. Lab 2 PCs" /></div>
               <div class="field">
                 <label class="label">Match field</label>
                 <select v-model="ruleForm.match_field" class="select">
                   <option value="hostname">Hostname contains</option>
-                  <option value="mac">MAC prefix / contains</option>
+                  <option value="mac">MAC contains</option>
                   <option value="os">OS contains</option>
                   <option value="tag">Tag contains</option>
                 </select>
               </div>
-              <div class="field">
-                <label class="label">Match text</label>
-                <input v-model="ruleForm.match_value" class="input mono" placeholder="e.g. FIN-" />
-              </div>
+              <div class="field"><label class="label">Match text</label><input v-model="ruleForm.match_value" class="input mono" placeholder="e.g. LAB2-" /></div>
             </div>
             <div class="form-row-3">
-              <div class="field">
-                <label class="label">Set Organization</label>
-                <input v-model="ruleForm.organization" list="inv-orgs" class="input" placeholder="Acme Corp" />
-              </div>
-              <div class="field">
-                <label class="label">Set Location</label>
-                <input v-model="ruleForm.location" list="inv-locs" class="input" placeholder="HQ Floor 3" />
-              </div>
-              <div class="field">
-                <label class="label">Set Department</label>
-                <input v-model="ruleForm.department" list="inv-depts" class="input" placeholder="Finance" />
-              </div>
+              <div class="field"><label class="label">Organization</label><input v-model="ruleForm.organization" class="input" placeholder="Acme Corp" /></div>
+              <div class="field"><label class="label">Location</label><input v-model="ruleForm.location" class="input" placeholder="Building A" /></div>
+              <div class="field"><label class="label">Department</label><input v-model="ruleForm.department" class="input" placeholder="IT" /></div>
             </div>
             <div class="between">
-              <span class="faint" style="font-size: 11.5px">Runs automatically on agent enroll/sync without overwriting manual edits.</span>
-              <button class="btn btn-sm btn-primary" :disabled="savingRule" @click="createAutoRule">
-                <Icon name="plus" :size="13" /> Add Rule
-              </button>
+              <span class="faint" style="font-size: 11.5px">Runs automatically without overwriting manual edits.</span>
+              <button class="btn btn-sm btn-primary" :disabled="savingRule" @click="createAutoRule"><Icon name="plus" :size="13" /> Add Rule</button>
             </div>
           </div>
         </div>
 
         <div class="table-wrap" style="border: 1px solid var(--line); border-radius: 9px">
           <table class="data">
-            <thead>
-              <tr><th>Rule</th><th>Condition</th><th>Assigns</th><th>Status</th><th v-if="operator"></th></tr>
-            </thead>
+            <thead><tr><th>Rule</th><th>Condition</th><th>Assigns</th><th>Status</th><th v-if="operator"></th></tr></thead>
             <tbody>
-              <tr v-if="!rules.length">
-                <td :colspan="operator ? 5 : 4"><div class="empty" style="padding: 18px">No auto-assign rules yet.</div></td>
-              </tr>
+              <tr v-if="!rules.length"><td :colspan="operator ? 5 : 4"><div class="empty" style="padding: 18px">No rules yet.</div></td></tr>
               <tr v-for="r in rules" :key="r.id">
                 <td class="cell-main">{{ r.name }}</td>
                 <td class="mono faint">{{ r.match_field }} ~ "{{ r.match_value }}"</td>
@@ -754,22 +1228,13 @@ onBeforeUnmount(() => {
                     <span v-if="r.department" class="badge badge-good">{{ r.department }}</span>
                   </div>
                 </td>
-                <td>
-                  <button class="btn btn-sm" :disabled="!operator" @click="toggleAutoRule(r)">
-                    {{ r.enabled ? 'Active' : 'Paused' }}
-                  </button>
-                </td>
-                <td v-if="operator" class="right">
-                  <button class="btn btn-icon btn-sm btn-danger" title="Delete rule" @click="deleteAutoRule(r)">
-                    <Icon name="trash" :size="13" />
-                  </button>
-                </td>
+                <td><button class="btn btn-sm" :disabled="!operator" @click="toggleAutoRule(r)">{{ r.enabled ? 'Active' : 'Paused' }}</button></td>
+                <td v-if="operator" class="right"><button class="btn btn-icon btn-sm btn-danger" @click="deleteAutoRule(r)"><Icon name="trash" :size="13" /></button></td>
               </tr>
             </tbody>
           </table>
         </div>
       </div>
-
       <template #footer>
         <button v-if="operator && rules.length" class="btn" :disabled="applyingRules" @click="applyAutoRulesNow">
           {{ applyingRules ? 'Applying…' : 'Run Rules Now' }}

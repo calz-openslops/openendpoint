@@ -50,10 +50,12 @@ pub struct AgentCard {
     pub asset_tag: String,
     pub mac_addresses: Value,
     pub cpu_model: String,
+    pub gpu_model: String,
     pub ram_detail: String,
     pub storage_drives: Value,
     pub monitors: Value,
     pub inventory_synced_at: Option<i64>,
+    pub custom_fields: Value,
     pub cpu_pct: Option<f64>,
     pub mem_used: Option<i64>,
     pub mem_total: Option<i64>,
@@ -111,7 +113,9 @@ const AGENT_SELECT: &str = r#"
 SELECT a.id, a.name, a.hostname, a.os, a.platform, a.arch, a.version, a.tags,
        a.last_seen, a.enrolled_at, a.pending_update, a.disabled, a.notes,
        a.organization, a.location, a.department, a.assigned_user, a.asset_tag,
-       a.mac_addresses, a.cpu_model, a.ram_detail, a.storage_drives, a.monitors, a.inventory_synced_at,
+       a.mac_addresses, a.cpu_model,
+       COALESCE(NULLIF(a.gpu_model, ''), NULLIF(m.extra->>'gpu_name', ''), '') AS gpu_model,
+       a.ram_detail, a.storage_drives, a.monitors, a.inventory_synced_at, a.custom_fields,
        m.cpu_pct, m.mem_used, m.mem_total, m.cpu_temp_c, m.gpu_temp_c, m.gpu_pct,
        m.system_power_w, m.cpu_power_w, m.gpu_power_w, m.net_rx_bps, m.net_tx_bps,
        m.disk_used, m.disk_total, m.uptime_s, m.fps_avg, m.fps_low1,
@@ -121,7 +125,7 @@ LEFT JOIN LATERAL (
     SELECT cpu_pct, mem_used, mem_total, cpu_temp_c, gpu_temp_c, gpu_pct,
            system_power_w, cpu_power_w, gpu_power_w, net_rx_bps, net_tx_bps,
            disk_used, disk_total, uptime_s, fps_avg, fps_low1,
-           battery_pct, battery_health_pct, battery_cycles, battery_state
+           battery_pct, battery_health_pct, battery_cycles, battery_state, extra
     FROM metrics
     WHERE agent_id = a.id
     ORDER BY ts DESC

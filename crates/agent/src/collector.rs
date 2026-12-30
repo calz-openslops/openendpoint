@@ -295,10 +295,17 @@ impl Collector {
 
         let storage_drives = collect_storage_drives();
         let monitors = collect_monitors();
+        let gpu_model = self
+            .last_gpu
+            .as_ref()
+            .map(|g| g.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(collect_gpu_model);
 
         HardwareInventory {
             mac_addresses,
             cpu_model,
+            gpu_model,
             ram_detail,
             storage_drives,
             monitors,
@@ -627,6 +634,70 @@ $out | ConvertTo-Json -Compress
 #[cfg(not(any(target_os = "linux", windows)))]
 fn collect_monitors() -> Vec<Value> {
     Vec::new()
+}
+
+#[cfg(windows)]
+fn collect_gpu_model() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -and $_.Name -notmatch 'Microsoft Basic Display|Remote Display|Virtual' } |
+  Select-Object -ExpandProperty Name -Unique)
+if (-not $gpus) {
+  $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name } |
+    Select-Object -ExpandProperty Name -Unique)
+}
+($gpus -join ' + ')
+"#;
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_gpu_model() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+    {
+        if out.status.success() {
+            let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+            if !names.is_empty() {
+                return Some(names.join(" + "));
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("lspci").output() {
+        if out.status.success() {
+            let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.contains("VGA compatible controller") || l.contains("3D controller"))
+                .filter_map(|l| l.split(": ").nth(1))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !names.is_empty() {
+                return Some(names.join(" + "));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn collect_gpu_model() -> Option<String> {
+    None
 }
 
 fn round1(v: f64) -> f64 {

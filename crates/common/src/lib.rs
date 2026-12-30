@@ -114,6 +114,9 @@ pub struct HardwareInventory {
     /// Full CPU model string, e.g. `Intel Core i7-13700 (16C/24T)`.
     #[serde(default)]
     pub cpu_model: Option<String>,
+    /// GPU model name(s), e.g. `NVIDIA GeForce RTX 4080` or `AMD Radeon Graphics`.
+    #[serde(default)]
+    pub gpu_model: Option<String>,
     /// Human-readable RAM summary, e.g. `32 GB DDR5 (2x16 GB)`.
     #[serde(default)]
     pub ram_detail: Option<String>,

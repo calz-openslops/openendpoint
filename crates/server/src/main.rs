@@ -197,6 +197,15 @@ async fn main() -> anyhow::Result<()> {
             "/versions/{id}",
             axum::routing::delete(routes::versions::delete_version),
         )
+        .route("/inventory/columns", get(routes::inventory::list_columns).post(routes::inventory::insert_column))
+        .route("/inventory/columns/reset", post(routes::inventory::reset_columns))
+        .route("/inventory/columns/reorder", post(routes::inventory::reorder_columns))
+        .route(
+            "/inventory/columns/{id}",
+            axum::routing::patch(routes::inventory::update_column)
+                .delete(routes::inventory::delete_column),
+        )
+        .route("/inventory/cell", axum::routing::patch(routes::inventory::update_cell))
         .route(
             "/inventory/rules",
             get(routes::inventory::list_rules).post(routes::inventory::create_rule),
@@ -601,6 +610,7 @@ async fn bootstrap(state: &SharedState) -> anyhow::Result<()> {
         }
     }
     routes::log_rules::seed_builtin_templates(state).await?;
+    routes::inventory::seed_default_columns(state).await?;
     Ok(())
 }
 

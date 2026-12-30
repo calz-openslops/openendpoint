@@ -29,6 +29,18 @@ export interface MonitorInfo {
   serial?: string
 }
 
+export interface InventoryColumn {
+  id: string
+  col_key: string
+  label: string
+  data_source: string
+  col_type: 'text' | 'number' | 'currency' | 'date' | 'readonly' | string
+  width_px: number
+  position: number
+  visible: boolean
+  created_at: number
+}
+
 export interface InventoryAutoRule {
   id: string
   name: string
@@ -62,10 +74,12 @@ export interface Agent {
   asset_tag?: string
   mac_addresses?: Array<MacEntry | string>
   cpu_model?: string
+  gpu_model?: string
   ram_detail?: string
   storage_drives?: StorageDrive[]
   monitors?: MonitorInfo[]
   inventory_synced_at?: number | null
+  custom_fields?: Record<string, string>
   online: boolean
   cpu_pct: number | null
   mem_pct: number | null
