@@ -741,7 +741,7 @@ onBeforeUnmount(() => {
               class="faint"
               style="font-size: 11.5px; margin-top: 8px"
             >
-              Windows desktop boards that don't expose ACPI thermal zones require <strong>LibreHardwareMonitor</strong> (or OpenHardwareMonitor) WMI running to read CPU die temperature without installing unsigned kernel drivers.
+              CPU temperature is read automatically via Microsoft-signed PawnIO (v0.4.3+ agent) or Windows ACPI / LibreHardwareMonitor WMI.
             </div>
           </div>
         </div>

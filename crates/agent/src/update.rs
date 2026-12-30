@@ -85,6 +85,8 @@ pub async fn apply_update(
              for ($i = 0; $i -lt 8; $i++) {{\n\
                try {{ Copy-Item -Force -ErrorAction Stop $new $exe; break }} catch {{ Start-Sleep -Milliseconds 800; Stop-Process -Name 'openendpoint-agent' -Force }}\n\
              }}\n\
+             $uninst = 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenEndpointAgent'\n\
+             if (Test-Path $uninst) {{ Set-ItemProperty -Path $uninst -Name 'DisplayVersion' -Value {ver} }}\n\
              $task = Get-ScheduledTask -TaskName 'OpenEndpointAgent'\n\
              if ($task) {{ Start-ScheduledTask -TaskName 'OpenEndpointAgent' }} else {{ Start-Process -FilePath $exe -ArgumentList @('run','--config',$cfg) -WindowStyle Hidden }}\n\
              Remove-Item -Force $new\nRemove-Item -Force $PSCommandPath\n\
@@ -92,6 +94,7 @@ pub async fn apply_update(
             new = ps_quote(&new_path.to_string_lossy()),
             exe = ps_quote(&current.to_string_lossy()),
             cfg = ps_quote(&config_path.to_string_lossy()),
+            ver = ps_quote(&update.version),
         );
         std::fs::write(&script, body)?;
         let tr = format!(

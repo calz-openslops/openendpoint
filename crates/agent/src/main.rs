@@ -3,6 +3,8 @@ mod collector;
 mod config;
 mod gpu;
 mod logs;
+#[cfg(windows)]
+mod pawnio;
 mod power;
 mod remote_exec;
 mod service;
@@ -310,6 +312,14 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         cfg.insecure_tls,
         cfg.ca_cert_path.as_deref(),
     )?;
+
+    // Keep Windows Control Panel -> Programs & Features DisplayVersion in sync after silent updates
+    sync_windows_uninstall_version();
+
+    // Ensure Microsoft-signed PawnIO driver is installed silently on Windows BEFORE initializing sensors
+    #[cfg(windows)]
+    pawnio::ensure_pawnio_installed(&cfg.state_path(), &client).await;
+
     let mut collector = collector::Collector::new();
     let mut log_collector = logs::LogCollector::new(&cfg.state_path());
     let mut emergency = remote_exec::EmergencyController::new();
@@ -584,3 +594,27 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
+
+#[cfg(windows)]
+fn sync_windows_uninstall_version() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ver = env!("CARGO_PKG_VERSION");
+    let _ = std::process::Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenEndpointAgent",
+            "/v",
+            "DisplayVersion",
+            "/t",
+            "REG_SZ",
+            "/d",
+            ver,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(not(windows))]
+fn sync_windows_uninstall_version() {}

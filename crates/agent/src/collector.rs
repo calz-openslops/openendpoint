@@ -43,6 +43,9 @@ pub struct Collector {
     /// Cached ACPI thermal-zone reading (Windows fallback, refreshed once a minute).
     #[cfg(windows)]
     wmi_temp: Option<(Instant, Option<f64>)>,
+    /// Native Microsoft-signed PawnIO CPU thermal & RAPL power reader (Windows).
+    #[cfg(windows)]
+    pawnio: crate::pawnio::PawnIoCpuSensor,
 }
 
 impl Collector {
@@ -71,6 +74,8 @@ impl Collector {
             battery_cache: None,
             #[cfg(windows)]
             wmi_temp: None,
+            #[cfg(windows)]
+            pawnio: crate::pawnio::PawnIoCpuSensor::new(),
         }
     }
 
@@ -152,13 +157,20 @@ impl Collector {
             self.prev_disk = Some((read, write, Instant::now()));
         }
 
-        // --- temperatures ---
+        // --- temperatures & native Windows PawnIO CPU sensor ---
         #[cfg(target_os = "linux")]
-        let (mut cpu_temp, mut gpu_temp_comp) = linux_hwmon_temps();
+        let (mut cpu_temp, mut gpu_temp_comp, pawnio_power_w) = {
+            let (c, g) = linux_hwmon_temps();
+            (c, g, None::<f64>)
+        };
         #[cfg(windows)]
-        let (mut cpu_temp, mut gpu_temp_comp) = (self.windows_wmi_temp(), None);
+        let (mut cpu_temp, mut gpu_temp_comp, pawnio_power_w) = {
+            let p = self.pawnio.sample();
+            let c = p.cpu_temp_c.or_else(|| self.windows_wmi_temp());
+            (c, None, p.cpu_power_w)
+        };
         #[cfg(not(any(target_os = "linux", windows)))]
-        let (mut cpu_temp, mut gpu_temp_comp) = (None, None);
+        let (mut cpu_temp, mut gpu_temp_comp, pawnio_power_w) = (None, None, None::<f64>);
 
         let (comp_cpu, comp_gpu) = component_temps(&self.components);
         if cpu_temp.is_none() {
@@ -178,7 +190,7 @@ impl Collector {
         let gpu_pct = gpu.as_ref().and_then(|g| g.pct);
 
         // --- power ---
-        let rapl = self.cpu_power.sample();
+        let rapl = self.cpu_power.sample().or(pawnio_power_w);
         let cpu_power_w = match rapl {
             Some(w) => w,
             None => cfg.cpu_tdp_w * (0.12 + 0.88 * (cpu_pct / 100.0).clamp(0.0, 1.0)),
@@ -1223,13 +1235,19 @@ foreach ($ns in @('root/LibreHardwareMonitor', 'root/OpenHardwareMonitor')) {
   }
 }
 
-# 3: HWiNFO64 Virtual Sensor Bus (Registry)
-foreach ($regPath in @('HKCU:\Software\HWiNFO64\VSB', 'HKLM:\Software\HWiNFO64\VSB')) {
+# 3: HWiNFO64 Virtual Sensor Bus & AIDA64 SensorValues (scan HKEY_USERS\* too since agent runs as SYSTEM)
+$hwPaths = @('HKCU:\Software\HWiNFO64\VSB', 'HKLM:\Software\HWiNFO64\VSB')
+if (Test-Path 'Registry::HKEY_USERS') {
+  Get-ChildItem 'Registry::HKEY_USERS' 2>$null | ForEach-Object {
+    $hwPaths += "$($_.PSPath)\Software\HWiNFO64\VSB"
+  }
+}
+foreach ($regPath in $hwPaths) {
   if (Test-Path $regPath) {
     $props = Get-ItemProperty $regPath 2>$null
     if ($props) {
       foreach ($p in $props.PSObject.Properties) {
-        if ($p.Name -match '^Label(\d+)$' -and $p.Value -match 'CPU \(Tctl/Tdie\)|CPU Package|Core Temperatures|CPU Die') {
+        if ($p.Name -match '^Label(\d+)$' -and $p.Value -match 'CPU \(Tctl/Tdie\)|CPU Package|Core Temperatures|CPU Die|CPU$') {
           $idx = $Matches[1]
           $raw = $props."ValueRaw$idx"
           if ($raw) { Emit ([double]$raw) }
@@ -1239,19 +1257,38 @@ foreach ($regPath in @('HKCU:\Software\HWiNFO64\VSB', 'HKLM:\Software\HWiNFO64\V
   }
 }
 
-# 4: PerfFormattedData ThermalZoneInformation (often works on Win10/11 when MSAcpi fails)
-$tz = @(Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation 2>$null)
-$best = $null
-foreach ($z in $tz) {
-  $c = $null
-  if ($z.HighPrecisionTemperature -and $z.HighPrecisionTemperature -gt 2800) {
-    $c = ($z.HighPrecisionTemperature / 10.0) - 273.15
-  } elseif ($z.Temperature -and $z.Temperature -gt 280) {
-    $c = $z.Temperature - 273.15
+$aidaPaths = @('HKCU:\Software\FinalWire\AIDA64\SensorValues')
+if (Test-Path 'Registry::HKEY_USERS') {
+  Get-ChildItem 'Registry::HKEY_USERS' 2>$null | ForEach-Object {
+    $aidaPaths += "$($_.PSPath)\Software\FinalWire\AIDA64\SensorValues"
   }
-  if ($c -gt 10 -and $c -lt 125 -and ($null -eq $best -or $c -gt $best)) { $best = $c }
 }
-if ($null -ne $best) { Emit $best }
+foreach ($ap in $aidaPaths) {
+  if (Test-Path $ap) {
+    $props = Get-ItemProperty $ap 2>$null
+    if ($props) {
+      foreach ($k in @('Value.TCPUDIO', 'Value.TCPUPKG', 'Value.TCPU')) {
+        if ($props.$k) { Emit ([double]$props.$k) }
+      }
+    }
+  }
+}
+
+# 4: PerfFormattedData & PerfRawData ThermalZoneInformation (often works on Win10/11 when MSAcpi fails)
+foreach ($cls in @('Win32_PerfFormattedData_Counters_ThermalZoneInformation', 'Win32_PerfRawData_Counters_ThermalZoneInformation')) {
+  $tz = @(Get-CimInstance -ClassName $cls 2>$null)
+  $best = $null
+  foreach ($z in $tz) {
+    $c = $null
+    if ($z.HighPrecisionTemperature -and $z.HighPrecisionTemperature -gt 2800) {
+      $c = ($z.HighPrecisionTemperature / 10.0) - 273.15
+    } elseif ($z.Temperature -and $z.Temperature -gt 280) {
+      $c = $z.Temperature - 273.15
+    }
+    if ($c -gt 10 -and $c -lt 125 -and ($null -eq $best -or $c -gt $best)) { $best = $c }
+  }
+  if ($null -ne $best) { Emit $best }
+}
 
 # 5: MSAcpi_ThermalZoneTemperature (scan all zones, ignore dummy 0 / 27.8C if higher real zone exists)
 $acpi = @(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature 2>$null)
