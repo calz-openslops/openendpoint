@@ -310,13 +310,13 @@ async function toggleDisabled() {
 
 async function removeAgent() {
   if (!agent.value) return
-  if (!confirm(`Delete ${agent.value.name} and all of its telemetry and logs? This cannot be undone.`)) return
+  if (!confirm(`Move "${agent.value.name}" to the Trash Bin? You can restore it or trigger permanent agent self-destruct from Endpoints → Trash Bin.`)) return
   try {
-    await api(`/agents/${id.value}`, { method: 'DELETE' })
-    toast('Endpoint deleted')
+    await api(`/agents/${id.value}/trash`, { method: 'POST', body: { reason: '' } })
+    toast(`Moved "${agent.value.name}" to Trash Bin`)
     router.push('/endpoints')
   } catch (e: any) {
-    toast(e?.message || 'Delete failed', 'error')
+    toast(e?.message || 'Move to trash failed', 'error')
   }
 }
 

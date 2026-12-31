@@ -30,6 +30,7 @@ const EDITABLE: &[&str] = &[
     "collect_error_logs",
     "log_tail_lines",
     "fps_file",
+    "trash_auto_destruct_days",
 ];
 
 pub async fn get_settings(
@@ -101,8 +102,8 @@ pub async fn patch_settings(
                 let rate: f64 = val
                     .parse()
                     .map_err(|_| AppError::bad("invalid electricity rate"))?;
-                if !(0.0..=1000.0).contains(&rate) {
-                    return Err(AppError::bad("electricity rate must be between 0 and 1000"));
+                if !(0.0..=1_000_000.0).contains(&rate) {
+                    return Err(AppError::bad("electricity rate must be between 0 and 1,000,000"));
                 }
                 val = rate.to_string();
             }
@@ -111,6 +112,12 @@ pub async fn patch_settings(
                     .parse()
                     .map_err(|_| AppError::bad("invalid retention"))?;
                 val = days.clamp(1, 3650).to_string();
+            }
+            "trash_auto_destruct_days" => {
+                let days: i64 = val
+                    .parse()
+                    .map_err(|_| AppError::bad("invalid trash auto-destruct days"))?;
+                val = days.clamp(0, 3650).to_string();
             }
             "agent_interval_secs" => {
                 let n: i64 = val

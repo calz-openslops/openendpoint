@@ -45,12 +45,27 @@ export function fmtEnergy(kwh: number | null | undefined): string {
   return `${kwh.toFixed(2)} kWh`
 }
 
-const symbols: Record<string, string> = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', CAD: 'C$', AUD: 'A$' }
+const symbols: Record<string, string> = {
+  USD: '$',
+  KHR: '៛',
+  EUR: '€',
+  GBP: '£',
+  JPY: '¥',
+  CAD: 'C$',
+  AUD: 'A$',
+}
 
 export function money(value: number | null | undefined, currency = 'USD'): string {
-  if (value === null || value === undefined) return '—'
-  const symbol = symbols[currency.toUpperCase()]
-  if (symbol) return `${symbol}${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+  if (value === null || value === undefined || Number.isNaN(value)) return '—'
+  const code = currency.toUpperCase()
+  if (code === 'KHR') {
+    return `${Math.round(value).toLocaleString('en-US')} ៛`
+  }
+  const symbol = symbols[code]
+  const digits = code === 'JPY' ? 0 : 2
+  if (symbol) {
+    return `${symbol}${value.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })}`
+  }
   return `${value.toFixed(2)} ${currency}`
 }
 

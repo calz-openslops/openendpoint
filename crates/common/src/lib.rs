@@ -111,6 +111,9 @@ pub struct HardwareInventory {
     /// List of network MAC entries, e.g. `{"interface":"eth0","mac":"AA:BB:CC:DD:EE:FF","ip":"10.0.0.5"}` or plain MAC strings.
     #[serde(default)]
     pub mac_addresses: Vec<Value>,
+    /// System or motherboard model (e.g. `Dell OptiPlex 7010`, `Lenovo ThinkPad T14`, or `ASUS ROG STRIX B650E`).
+    #[serde(default)]
+    pub computer_model: Option<String>,
     /// Full CPU model string, e.g. `Intel Core i7-13700 (16C/24T)`.
     #[serde(default)]
     pub cpu_model: Option<String>,
@@ -343,6 +346,10 @@ pub struct IngestResponse {
     pub pending_deployments: Vec<AgentDeployTask>,
     #[serde(default)]
     pub active_emergency: Option<AgentEmergencyTask>,
+    /// When true, the server has permanently decommissioned this device: the agent acknowledges,
+    /// removes its service, config, state, and binary, and exits forever.
+    #[serde(default)]
+    pub self_destruct: bool,
 }
 
 /// Runtime configuration handed down by the server on enrollment/ingest.

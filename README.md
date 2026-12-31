@@ -1,4 +1,4 @@
-# openendpoint (`v0.4.4`)
+# openendpoint (`v0.4.5`)
 
 **openendpoint** (`endpoint cybersecurity`) is a lightweight, self-hosted **IT security endpoint reporting and management platform** for Windows and Linux fleets — built for hardware/storage/energy monitoring, security logs, inventory, remote administration, silent software deployment, network quarantine, and device location tracking without intrusive antivirus overhead.
 
@@ -18,7 +18,8 @@
 
 **Security & Agent Highlights**
 - **Optional 2FA (Google Authenticator)** — Per-user RFC 6238 TOTP under **Settings → Account** with locally generated QR codes, 8 single-use recovery backup codes, and admin 2FA reset.
-- **Low-Resource Agent** — Single-threaded Rust binary (~3.5–4.2 MB), native Windows CPU thermals & AMD/Intel RAPL wattage via Microsoft-signed PawnIO, SMBIOS hardware-ID deduplication, live hostname sync, and 1-click silent fleet updates from **Settings → Agent updates**.
+- **Low-Resource Agent** — Single-threaded Rust binary (~3.5–4.2 MB), native Windows CPU thermals & AMD/Intel RAPL wattage via Microsoft-signed PawnIO, native NVMe & ATA SMART storage thermal/lifespan sensors (Windows & Linux, zero `smartctl` required), auto-detected computer/motherboard model, SMBIOS hardware-ID deduplication, live hostname sync, 1-click silent fleet updates, and **Device Trash Bin + Remote Agent Self-Destruct** (manual or automatic timer).
+- **Multi-Currency Energy Billing** — Supports `USD ($)`, `KHR (៛ Khmer Riel)`, `EUR (€)`, `GBP (£)`, `JPY (¥)`, `CAD`, and `AUD`.
 
 ---
 
@@ -201,8 +202,8 @@ curl -fsSL YOUR_SERVER_URL/download/install.sh | sudo sh -s -- --server YOUR_SER
 
 #### Method 2 — Debian / Ubuntu `.deb` Package (from GitHub Releases)
 ```bash
-curl -fsSLO https://github.com/calz-openslops/openendpoint/releases/download/v0.4.4/openendpoint-agent_0.4.4_amd64.deb
-sudo dpkg -i openendpoint-agent_0.4.4_amd64.deb
+curl -fsSLO https://github.com/calz-openslops/openendpoint/releases/download/v0.4.5/openendpoint-agent_0.4.5_amd64.deb
+sudo dpkg -i openendpoint-agent_0.4.5_amd64.deb
 sudo openendpoint-agent enroll --server YOUR_SERVER_URL --key oe_enroll_YOUR_KEY
 sudo openendpoint-agent install-service
 ```

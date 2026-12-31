@@ -780,6 +780,109 @@ async fn restore_os_isolation(_state_dir: &Path) -> (bool, String) {
     (true, "nothing to restore on this OS".into())
 }
 
+// ---------------------------------------------------------------------------
+// Remote Agent Self-Destruct (Full Unattended Self-Uninstall)
+// ---------------------------------------------------------------------------
+
+/// Completely uninstall this agent from the machine after receiving a server self-destruct signal:
+/// lifts any active network isolation, removes the OS service/scheduled task, deletes config &
+/// credentials so the device never contacts the server again, and removes the executable itself.
+pub async fn execute_self_destruct(state_dir: &Path, config_path: &Path) {
+    // 1) Safety first: never leave a machine quarantined without an agent
+    let _ = restore_network_isolation(state_dir).await;
+
+    let exe_path = std::env::current_exe().ok();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        let install_dir = exe_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files\OpenEndpoint"));
+
+        // Remove scheduled task, Start Menu shortcut, and Control Panel Uninstall entry
+        let ps = format!(
+            r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Unregister-ScheduledTask -TaskName 'OpenEndpointAgent' -Confirm:$false
+Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('CommonStartMenu')) 'Programs\OpenEndpoint Agent.lnk')
+Remove-Item -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenEndpointAgent' -Force
+Remove-Item -Path {cfg} -Force
+Remove-Item -Path {state} -Recurse -Force
+"#,
+            cfg = ps_quote(&config_path.to_string_lossy()),
+            state = ps_quote(&state_dir.to_string_lossy()),
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        // Spawn a detached cmd.exe cleanup after this process exits so Windows lets us delete the .exe & folder
+        let dir_str = install_dir.to_string_lossy().to_string();
+        let state_str = state_dir.to_string_lossy().to_string();
+        let cleanup_cmd = format!(
+            "timeout /t 2 /nobreak >nul & rmdir /s /q \"{state_str}\" & rmdir /s /q \"{dir_str}\""
+        );
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/C", &cleanup_cmd])
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Remove systemd unit, desktop entry, config, state, and binary cleanly
+        let _ = std::fs::remove_file(config_path);
+        if let Some(cfg_dir) = config_path.parent() {
+            if cfg_dir.to_string_lossy().contains("openendpoint") {
+                let _ = std::fs::remove_dir_all(cfg_dir);
+            }
+        }
+        let _ = std::fs::remove_dir_all(state_dir);
+        let _ = std::fs::remove_file("/usr/share/applications/openendpoint-agent.desktop");
+        let _ = std::fs::remove_file("/etc/systemd/system/openendpoint-agent.service");
+
+        let exe_del = exe_path
+            .as_ref()
+            .map(|p| format!("rm -f '{}'", p.display()))
+            .unwrap_or_default();
+        let script = format!(
+            "sleep 1; \
+             systemctl disable openendpoint-agent 2>/dev/null || true; \
+             rm -f /etc/systemd/system/openendpoint-agent.service; \
+             systemctl daemon-reload 2>/dev/null || true; \
+             rm -rf /etc/openendpoint /var/lib/openendpoint; \
+             {exe_del}; \
+             systemctl stop openendpoint-agent 2>/dev/null || true"
+        );
+        let _ = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("nohup /bin/sh -c \"{}\" >/dev/null 2>&1 &", script.replace('"', "\\\""))])
+            .spawn();
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_dir_all(state_dir);
+        if let Some(p) = exe_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn spawn_emergency_overlay(state_dir: &Path, task: &AgentEmergencyTask) -> Option<Child> {
     let _ = std::fs::create_dir_all(state_dir);

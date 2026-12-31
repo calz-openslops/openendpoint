@@ -171,6 +171,7 @@ export interface Agent {
   assigned_user?: string
   asset_tag?: string
   mac_addresses?: Array<MacEntry | string>
+  computer_model?: string
   cpu_model?: string
   gpu_model?: string
   ram_detail?: string
@@ -187,6 +188,10 @@ export interface Agent {
   isolated_at?: number | null
   isolated_by?: string
   isolated_reason?: string
+  trashed_at?: number | null
+  trashed_by?: string
+  trash_reason?: string
+  self_destruct_requested_at?: number | null
   online: boolean
   cpu_pct: number | null
   mem_pct: number | null

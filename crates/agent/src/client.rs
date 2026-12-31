@@ -153,6 +153,22 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn ack_self_destruct(&self) -> Result<()> {
+        let res = self
+            .http
+            .post(self.url("/api/agent/self-destruct-ack"))
+            .header("x-agent-key", &self.agent_key)
+            .json(&serde_json::json!({ "ok": true }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("acknowledging self-destruct")?;
+        if !res.status().is_success() {
+            anyhow::bail!("self-destruct-ack failed with {}", res.status());
+        }
+        Ok(())
+    }
+
     pub async fn download(&self, path: &str) -> Result<Vec<u8>> {
         let res = self
             .http

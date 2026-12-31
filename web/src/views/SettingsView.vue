@@ -7,7 +7,7 @@ import { api, apiUpload } from '../api'
 import { onLive } from '../live'
 import { toast, copyText } from '../toast'
 import { isAdmin, session } from '../session'
-import { fmtBytes, relative, initials } from '../utils'
+import { fmtBytes, relative, initials, money } from '../utils'
 import type { Agent, AgentVersion, User } from '../types'
 
 const route = useRoute()
@@ -685,7 +685,7 @@ onBeforeUnmount(() => {
           <div class="card-body form-grid">
             <div class="form-row">
               <div class="field"><label class="label">Site name</label><input v-model="form.site_name" class="input" /></div>
-              <div class="field"><label class="label">Currency</label><select v-model="form.currency" class="select"><option value="USD">USD — US dollar</option><option value="EUR">EUR — Euro</option><option value="GBP">GBP — Pound sterling</option><option value="JPY">JPY — Yen</option><option value="CAD">CAD — Canadian dollar</option><option value="AUD">AUD — Australian dollar</option></select></div>
+              <div class="field"><label class="label">Currency</label><select v-model="form.currency" class="select"><option value="USD">USD — US dollar ($)</option><option value="KHR">KHR — Khmer Riel (៛)</option><option value="EUR">EUR — Euro (€)</option><option value="GBP">GBP — Pound sterling (£)</option><option value="JPY">JPY — Yen (¥)</option><option value="CAD">CAD — Canadian dollar (C$)</option><option value="AUD">AUD — Australian dollar (A$)</option></select></div>
             </div>
             <div class="form-row">
               <div class="field"><label class="label">Electricity rate ({{ form.currency }} per kWh)</label><input v-model="form.electricity_rate" class="input" type="number" step="0.0001" min="0" /><div class="faint" style="font-size: 11px">Applied to every dashboard and report cost calculation.</div></div>
@@ -699,14 +699,14 @@ onBeforeUnmount(() => {
           <div class="card-head"><div><h3 class="card-title">Cost preview</h3><p class="card-sub">At the configured rate</p></div></div>
           <div class="card-body">
             <div class="legend-list">
-              <div class="legend-row"><span>100 Wh</span><strong>{{ (Number(form.electricity_rate) * 0.1).toFixed(3) }} {{ form.currency }}</strong></div>
-              <div class="legend-row"><span>1 kWh</span><strong>{{ (Number(form.electricity_rate) * 1).toFixed(2) }} {{ form.currency }}</strong></div>
-              <div class="legend-row"><span>10 kWh</span><strong>{{ (Number(form.electricity_rate) * 10).toFixed(2) }} {{ form.currency }}</strong></div>
-              <div class="legend-row"><span>100 kWh</span><strong>{{ (Number(form.electricity_rate) * 100).toFixed(2) }} {{ form.currency }}</strong></div>
-              <div class="legend-row"><span>1 MWh</span><strong>{{ (Number(form.electricity_rate) * 1000).toFixed(2) }} {{ form.currency }}</strong></div>
+              <div class="legend-row"><span>100 Wh</span><strong>{{ money(Number(form.electricity_rate) * 0.1, form.currency) }}</strong></div>
+              <div class="legend-row"><span>1 kWh</span><strong>{{ money(Number(form.electricity_rate) * 1, form.currency) }}</strong></div>
+              <div class="legend-row"><span>10 kWh</span><strong>{{ money(Number(form.electricity_rate) * 10, form.currency) }}</strong></div>
+              <div class="legend-row"><span>100 kWh</span><strong>{{ money(Number(form.electricity_rate) * 100, form.currency) }}</strong></div>
+              <div class="legend-row"><span>1 MWh</span><strong>{{ money(Number(form.electricity_rate) * 1000, form.currency) }}</strong></div>
             </div>
             <div class="divider"></div>
-            <p class="auth-note">Example: at 0.87 per kWh, a 250 W machine running continuously for 30 days consumes 180 kWh and costs {{ (Number(form.electricity_rate) * 180).toFixed(2) }} {{ form.currency }}.</p>
+            <p class="auth-note">Example: at {{ money(Number(form.electricity_rate), form.currency) }} per kWh, a 250 W machine running continuously for 30 days consumes 180 kWh and costs {{ money(Number(form.electricity_rate) * 180, form.currency) }}.</p>
           </div>
         </div>
       </div>

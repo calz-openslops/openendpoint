@@ -115,6 +115,10 @@ async fn main() -> anyhow::Result<()> {
             post(routes::agent_api::ack_emergency),
         )
         .route(
+            "/agent/self-destruct-ack",
+            post(routes::agent_api::ack_self_destruct),
+        )
+        .route(
             "/agent/update-status",
             post(routes::agent_api::update_status),
         )
@@ -144,12 +148,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/dashboard", get(routes::telemetry::dashboard))
         .route("/agents", get(routes::agents::list_agents))
+        .route("/agents/trash", get(routes::agents::list_trashed_agents))
         .route(
             "/agents/{id}",
             get(routes::agents::get_agent)
                 .patch(routes::agents::update_agent)
                 .delete(routes::agents::delete_agent),
         )
+        .route("/agents/{id}/trash", post(routes::agents::trash_agent))
+        .route("/agents/{id}/restore", post(routes::agents::restore_agent))
         .route(
             "/agents/{id}/metrics",
             get(routes::telemetry::agent_metrics),
@@ -619,6 +626,7 @@ async fn bootstrap(state: &SharedState) -> anyhow::Result<()> {
         ("telegram_bot_token", ""),
         ("telegram_chat_id", ""),
         ("retention_days", "90"),
+        ("trash_auto_destruct_days", "30"),
         ("alert_cooldown_secs", "600"),
         ("agent_interval_secs", "10"),
         ("agent_log_interval_secs", "60"),
@@ -691,8 +699,17 @@ async fn background_tasks(state: SharedState) {
     offline.tick().await;
     let mut hw_sweep = tokio::time::interval(Duration::from_secs(15 * 60));
     hw_sweep.tick().await;
+    let mut trash_sweep = tokio::time::interval(Duration::from_secs(5 * 60));
+    trash_sweep.tick().await;
     loop {
         tokio::select! {
+            _ = trash_sweep.tick() => {
+                match routes::agents::sweep_trashed_auto_destruct(&state).await {
+                    Ok(n) if n > 0 => tracing::info!(count = n, "auto-triggered self-destruct for expired trashed devices"),
+                    Err(e) => tracing::warn!(error = %e, "trash auto-destruct sweep failed"),
+                    _ => {}
+                }
+            }
             _ = hw_sweep.tick() => {
                 if let Ok(promoted) = routes::hw_history::promote_all_expired(&state).await {
                     if promoted > 0 {

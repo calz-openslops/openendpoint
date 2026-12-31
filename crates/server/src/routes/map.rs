@@ -694,6 +694,7 @@ pub async fn list_map_devices(State(state): State<SharedState>) -> ApiResult<Val
         LEFT JOIN LATERAL (
             SELECT battery_pct FROM metrics WHERE agent_id = a.id ORDER BY ts DESC LIMIT 1
         ) m ON TRUE
+        WHERE a.trashed_at IS NULL
         ORDER BY a.is_missing DESC, LOWER(a.name) ASC
         "#,
     )
@@ -800,6 +801,14 @@ pub async fn set_device_location(
             if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
                 return Err(AppError::bad("invalid latitude or longitude"));
             }
+            let raw_label = body.label.trim();
+            let resolved_label = if raw_label.is_empty() || raw_label.eq_ignore_ascii_case("manual pin") {
+                reverse_geocode(&state, lat, lng)
+                    .await
+                    .unwrap_or_else(|| "Manual Pin".into())
+            } else {
+                raw_label.to_string()
+            };
             record_agent_location(
                 &state,
                 &id,
@@ -807,7 +816,7 @@ pub async fn set_device_location(
                 lng,
                 Some(25.0),
                 "manual",
-                body.label.trim(),
+                &resolved_label,
                 "",
                 "",
                 openendpoint_common::now_ms(),

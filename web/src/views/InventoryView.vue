@@ -20,6 +20,7 @@ const vFocus = {
 
 const DATA_SOURCE_OPTIONS = [
   { value: 'manual', label: 'Manual cell (editable)', defaultName: '', width: 145 },
+  { value: 'agent.computer_model', label: 'Agent · Computer Model (editable override)', defaultName: 'Model', width: 175 },
   { value: 'agent.gpu', label: 'Agent · GPU', defaultName: 'GPU', width: 205 },
   { value: 'agent.hostname', label: 'Agent · Hostname', defaultName: 'Hostname', width: 175 },
   { value: 'agent.mac_address', label: 'Agent · MAC Address', defaultName: 'MAC Address', width: 165 },
@@ -42,6 +43,7 @@ const DATA_SOURCE_OPTIONS = [
 ]
 
 const QUICK_INSERT_SOURCES = [
+  'agent.computer_model',
   'agent.gpu',
   'agent.serial_number',
   'agent.hardware_id',
@@ -74,6 +76,7 @@ const operator = computed(() => canOperate())
 const columns = ref<InventoryColumn[]>([])
 const computers = ref<Agent[]>([])
 const rules = ref<InventoryAutoRule[]>([])
+const currency = ref('USD')
 const initialLoading = ref(true)
 const saveState = ref<'idle' | 'saving' | 'saved'>('idle')
 
@@ -163,6 +166,8 @@ function rawCellValue(agent: Agent, col: InventoryColumn, rowIndex: number): str
   switch (col.data_source) {
     case 'auto_no':
       return String(rowIndex + 1)
+    case 'agent.computer_model':
+      return (agent.custom_fields?.[col.col_key] || '').trim() || agent.computer_model || ''
     case 'agent.hostname':
       return agent.hostname || agent.name || ''
     case 'agent.mac_address':
@@ -223,7 +228,7 @@ function displayCellValue(agent: Agent, col: InventoryColumn, rowIndex: number):
   if (!raw) return ''
   if (col.col_type === 'currency') {
     const num = Number(raw.replace(/[^0-9.-]/g, ''))
-    if (Number.isFinite(num) && raw.trim() !== '') return money(num, 'USD')
+    if (Number.isFinite(num) && raw.trim() !== '') return money(num, currency.value)
   }
   return raw
 }
@@ -388,14 +393,16 @@ function uniqueValuesForColumn(col: InventoryColumn): string[] {
 async function load(showSpinner = false) {
   if (showSpinner) initialLoading.value = true
   try {
-    const [colRes, agRes, ruleRes] = await Promise.all([
+    const [colRes, agRes, ruleRes, dashRes] = await Promise.all([
       api<{ columns: InventoryColumn[] }>('/inventory/columns'),
       api<{ agents: Agent[] }>('/agents'),
       api<{ rules: InventoryAutoRule[] }>('/inventory/rules'),
+      api<{ summary?: { currency?: string } }>('/dashboard?hours=1').catch(() => null),
     ])
     columns.value = colRes.columns
     computers.value = agRes.agents
     rules.value = ruleRes.rules
+    if (dashRes?.summary?.currency) currency.value = dashRes.summary.currency
   } catch (e: any) {
     toast(e?.message || 'Failed to load inventory sheet', 'error')
   } finally {
@@ -1071,7 +1078,7 @@ onBeforeUnmount(() => {
         <div class="inline wrap" style="gap: 14px">
           <span><strong>{{ filteredRows.length }}</strong> of {{ computers.length }} computers</span>
           <span><strong>{{ columns.length }}</strong> columns</span>
-          <span v-if="totalPrice > 0" class="mono">Total Price: <strong style="color: var(--text)">{{ money(totalPrice, 'USD') }}</strong></span>
+          <span v-if="totalPrice > 0" class="mono">Total Price: <strong style="color: var(--text)">{{ money(totalPrice, currency) }}</strong></span>
         </div>
         <div class="inline wrap" style="gap: 12px">
           <span class="inline" style="gap: 5px"><span class="gsheet-sync-dot"></span> Synced from agent</span>

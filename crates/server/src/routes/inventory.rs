@@ -337,7 +337,7 @@ struct DefaultCol<'a> {
 
 const DEFAULT_COLUMNS: &[DefaultCol<'static>] = &[
     DefaultCol { col_key: "row_no", label: "No", data_source: "auto_no", col_type: "readonly", width_px: 56 },
-    DefaultCol { col_key: "model", label: "Model", data_source: "manual", col_type: "text", width_px: 155 },
+    DefaultCol { col_key: "model", label: "Model", data_source: "agent.computer_model", col_type: "text", width_px: 175 },
     DefaultCol { col_key: "floor", label: "Floor", data_source: "manual", col_type: "text", width_px: 90 },
     DefaultCol { col_key: "campus", label: "Campus", data_source: "manual", col_type: "text", width_px: 125 },
     DefaultCol { col_key: "location", label: "Location", data_source: "agent.location", col_type: "text", width_px: 145 },
@@ -413,6 +413,7 @@ fn sanitize_source(raw: &str) -> String {
     match s.as_str() {
         "manual"
         | "auto_no"
+        | "agent.computer_model"
         | "agent.hostname"
         | "agent.mac_address"
         | "agent.monitor"

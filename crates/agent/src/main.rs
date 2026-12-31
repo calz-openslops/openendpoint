@@ -8,6 +8,7 @@ mod pawnio;
 mod power;
 mod remote_exec;
 mod service;
+mod smart;
 mod ui;
 mod update;
 
@@ -482,6 +483,12 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
 
             match client.ingest(&payload).await {
                 Ok(response) => {
+                    if response.self_destruct {
+                        warn!("server issued self-destruct signal — acknowledging and uninstalling permanently");
+                        let _ = client.ack_self_destruct().await;
+                        remote_exec::execute_self_destruct(&cfg.state_path(), &config_path).await;
+                        return Ok(());
+                    }
                     for _ in 0..backlog_send.len() {
                         backlog.pop_front();
                     }

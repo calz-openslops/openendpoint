@@ -281,6 +281,36 @@ pub async fn ingest(
     let host_ip = net.host_ip;
     let now = openendpoint_common::now_ms();
 
+    // If permanent self-destruct has been triggered (manually or via Trash auto-destruct timer),
+    // immediately instruct the agent to self-uninstall without recording any telemetry.
+    if agent.self_destruct_requested_at.is_some() {
+        return Ok(Json(IngestResponse {
+            ok: true,
+            server_time: now,
+            self_destruct: true,
+            message: "self-destruct initiated".into(),
+            ..Default::default()
+        }));
+    }
+
+    // If the device is sitting in the Trash Bin (not yet permanently deleted), stay quiet:
+    // do not store metrics/logs or fire alerts, only refresh last_seen so Restore/Self-Destruct work.
+    if agent.trashed_at.is_some() {
+        let _ = sqlx::query("UPDATE agents SET last_seen = $1, last_ip = $2, connected_via = $3 WHERE id = $4")
+            .bind(now)
+            .bind(&client_ip)
+            .bind(&connected_via)
+            .bind(&agent.id)
+            .execute(&state.db)
+            .await;
+        return Ok(Json(IngestResponse {
+            ok: true,
+            server_time: now,
+            message: "endpoint is in trash".into(),
+            ..Default::default()
+        }));
+    }
+
     let mut samples = body.backlog.clone();
     if let Some(m) = body.metrics.clone() {
         samples.push(m);
@@ -453,15 +483,17 @@ pub async fn ingest(
         sqlx::query(
             "UPDATE agents
              SET mac_addresses = $1,
-                 cpu_model = COALESCE(NULLIF($2, ''), cpu_model),
-                 gpu_model = COALESCE(NULLIF($3, ''), gpu_model),
-                 ram_detail = COALESCE(NULLIF($4, ''), ram_detail),
-                 storage_drives = $5,
-                 monitors = $6,
-                 inventory_synced_at = $7
-             WHERE id = $8",
+                 computer_model = COALESCE(NULLIF($2, ''), computer_model),
+                 cpu_model = COALESCE(NULLIF($3, ''), cpu_model),
+                 gpu_model = COALESCE(NULLIF($4, ''), gpu_model),
+                 ram_detail = COALESCE(NULLIF($5, ''), ram_detail),
+                 storage_drives = $6,
+                 monitors = $7,
+                 inventory_synced_at = $8
+             WHERE id = $9",
         )
         .bind(json!(inv.mac_addresses))
+        .bind(inv.computer_model.as_deref().unwrap_or(""))
         .bind(inv.cpu_model.as_deref().unwrap_or(""))
         .bind(inv.gpu_model.as_deref().unwrap_or(""))
         .bind(inv.ram_detail.as_deref().unwrap_or(""))
@@ -809,6 +841,7 @@ pub async fn ingest(
         pending_actions,
         pending_deployments,
         active_emergency,
+        self_destruct: false,
     }))
 }
 
@@ -1081,6 +1114,40 @@ pub async fn ack_emergency(
         .execute(&state.db)
         .await?;
     state.broadcast(json!({ "type": "emergency_broadcast", "id": body.broadcast_id }));
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Called by the agent right after receiving `self_destruct: true` and right before it deletes itself.
+/// Permanently removes the decommissioned agent record and all cascaded data from PostgreSQL.
+pub async fn ack_self_destruct(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let agent = authenticate_agent(&state, &headers).await?;
+    if agent.self_destruct_requested_at.is_none() {
+        return Err(AppError::bad("self-destruct was not requested for this agent"));
+    }
+    state
+        .cache
+        .del(&format!("oe:agent_auth:{}", agent.agent_key_hash))
+        .await;
+    sqlx::query("DELETE FROM agents WHERE id = $1")
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await?;
+    audit(
+        &state,
+        "agent",
+        "agent.self_destruct.confirmed",
+        &format!("{} ({})", agent.name, agent.hostname),
+    )
+    .await;
+    state.broadcast(json!({
+        "type": "agent_deleted",
+        "agent_id": agent.id,
+        "self_destructed": true,
+    }));
+    tracing::info!(agent_id = %agent.id, name = %agent.name, "agent confirmed self-destruct and was permanently deleted");
     Ok(Json(json!({ "ok": true })))
 }
 

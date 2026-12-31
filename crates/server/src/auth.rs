@@ -218,13 +218,13 @@ pub async fn authenticate_agent(
         .get_json::<crate::routes::agents::AgentRow>(&cache_key)
         .await
     {
-        if !cached.disabled {
+        if !cached.disabled || cached.trashed_at.is_some() {
             return Ok(cached);
         }
     }
 
     let row = sqlx::query_as::<_, crate::routes::agents::AgentRow>(
-        "SELECT * FROM agents WHERE agent_key_hash = $1 AND disabled = FALSE",
+        "SELECT * FROM agents WHERE agent_key_hash = $1 AND (disabled = FALSE OR trashed_at IS NOT NULL)",
     )
     .bind(&hash)
     .fetch_optional(&state.db)

@@ -187,7 +187,7 @@ const energyOption = computed(() => {
     },
     yAxis: [
       valueAxis('kWh', (v: number) => (v >= 1 ? `${v.toFixed(1)}` : `${(v * 1000).toFixed(0)}Wh`)),
-      valueAxis(currency, (v: number) => `${currency === 'USD' ? '$' : ''}${v.toFixed(2)}`),
+      valueAxis(currency, (v: number) => money(v, currency)),
     ],
     series: [
       barSeries('Organization kWh', series.map((p) => p.kwh), c.primary),

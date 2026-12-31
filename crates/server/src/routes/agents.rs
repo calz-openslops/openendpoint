@@ -1,7 +1,7 @@
 use crate::auth::{require_admin, require_operator, Claims};
 use crate::error::{ApiResult, AppError};
 use crate::state::SharedState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,10 @@ pub struct AgentRow {
     pub update_status: Option<Value>,
     pub notes: String,
     pub disabled: bool,
+    pub trashed_at: Option<i64>,
+    pub trashed_by: String,
+    pub trash_reason: String,
+    pub self_destruct_requested_at: Option<i64>,
 }
 
 #[derive(Debug, FromRow, Serialize)]
@@ -50,6 +54,7 @@ pub struct AgentCard {
     pub assigned_user: String,
     pub asset_tag: String,
     pub mac_addresses: Value,
+    pub computer_model: String,
     pub cpu_model: String,
     pub gpu_model: String,
     pub ram_detail: String,
@@ -66,6 +71,10 @@ pub struct AgentCard {
     pub isolated_at: Option<i64>,
     pub isolated_by: String,
     pub isolated_reason: String,
+    pub trashed_at: Option<i64>,
+    pub trashed_by: String,
+    pub trash_reason: String,
+    pub self_destruct_requested_at: Option<i64>,
     pub cpu_pct: Option<f64>,
     pub mem_used: Option<i64>,
     pub mem_total: Option<i64>,
@@ -123,11 +132,12 @@ const AGENT_SELECT: &str = r#"
 SELECT a.id, a.name, a.hostname, a.os, a.platform, a.arch, a.version, a.tags,
        a.last_seen, a.enrolled_at, a.pending_update, a.update_status, a.disabled, a.notes,
        a.organization, a.location, a.department, a.assigned_user, a.asset_tag,
-       a.mac_addresses, a.cpu_model,
+       a.mac_addresses, a.computer_model, a.cpu_model,
        COALESCE(NULLIF(a.gpu_model, ''), NULLIF(m.extra->>'gpu_name', ''), '') AS gpu_model,
        a.ram_detail, a.storage_drives, a.storage_health, a.monitors, a.inventory_synced_at, a.custom_fields,
        a.last_ip, a.connected_via, a.hardware_id, a.serial_number,
        a.network_isolated, a.isolated_at, a.isolated_by, a.isolated_reason,
+       a.trashed_at, a.trashed_by, a.trash_reason, a.self_destruct_requested_at,
        m.cpu_pct, m.mem_used, m.mem_total, m.cpu_temp_c, m.gpu_temp_c, m.gpu_pct,
        m.system_power_w, m.cpu_power_w, m.gpu_power_w, m.net_rx_bps, m.net_tx_bps,
        m.disk_used, m.disk_total, m.uptime_s, m.fps_avg, m.fps_low1,
@@ -146,20 +156,43 @@ LEFT JOIN LATERAL (
 "#;
 
 pub async fn list_agents(State(state): State<SharedState>) -> ApiResult<Value> {
-    let rows = sqlx::query_as::<_, AgentCard>(&format!("{AGENT_SELECT} ORDER BY LOWER(a.name)"))
-        .fetch_all(&state.db)
-        .await?;
+    let rows = sqlx::query_as::<_, AgentCard>(&format!(
+        "{AGENT_SELECT} WHERE a.trashed_at IS NULL ORDER BY LOWER(a.name)"
+    ))
+    .fetch_all(&state.db)
+    .await?;
     let agents: Vec<Value> = rows.iter().map(|r| agent_json(r, 120_000)).collect();
     let online = agents
         .iter()
         .filter(|a| a["online"].as_bool().unwrap_or(false))
         .count();
+    let trash_count: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM agents WHERE trashed_at IS NOT NULL")
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or((0,));
     let public_url = crate::state::public_url(&state).await.unwrap_or_default();
     Ok(Json(json!({
         "agents": agents,
         "total": agents.len(),
         "online": online,
+        "trash_count": trash_count.0,
         "public_url": public_url,
+    })))
+}
+
+pub async fn list_trashed_agents(State(state): State<SharedState>) -> ApiResult<Value> {
+    let rows = sqlx::query_as::<_, AgentCard>(&format!(
+        "{AGENT_SELECT} WHERE a.trashed_at IS NOT NULL ORDER BY a.trashed_at DESC"
+    ))
+    .fetch_all(&state.db)
+    .await?;
+    let agents: Vec<Value> = rows.iter().map(|r| agent_json(r, 120_000)).collect();
+    let auto_destruct_days = crate::state::get_u64(&state, "trash_auto_destruct_days", 30).await;
+    Ok(Json(json!({
+        "agents": agents,
+        "total": agents.len(),
+        "auto_destruct_days": auto_destruct_days,
     })))
 }
 
@@ -305,20 +338,159 @@ pub async fn update_agent(
     Ok(Json(json!({"ok": true})))
 }
 
-pub async fn delete_agent(
+#[derive(Deserialize, Default)]
+pub struct TrashInput {
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Move a device into the Trash Bin (soft delete). Hides it from active fleet tools without
+/// destroying data yet, keeping it reachable if you later Restore or trigger Self-Destruct.
+pub async fn trash_agent(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+    body: Option<Json<TrashInput>>,
+) -> Result<impl IntoResponse, AppError> {
+    require_admin(&claims)?;
+    let reason = body
+        .map(|Json(b)| b.reason.trim().chars().take(300).collect::<String>())
+        .unwrap_or_default();
+    let now = openendpoint_common::now_ms();
+    let res = sqlx::query(
+        "UPDATE agents
+         SET trashed_at = $1, trashed_by = $2, trash_reason = $3, disabled = TRUE, self_destruct_requested_at = NULL
+         WHERE id = $4",
+    )
+    .bind(now)
+    .bind(&claims.username)
+    .bind(&reason)
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("endpoint not found".into()));
+    }
+    invalidate_agent_auth_cache(&state, &id).await;
+    audit(&state, &claims.username, "agent.trash", &id).await;
+    state.broadcast(json!({"type": "agent_deleted", "agent_id": id}));
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Restore a device from the Trash Bin (also cancels any pending self-destruct that hasn't executed yet).
+pub async fn restore_agent(
     State(state): State<SharedState>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     require_admin(&claims)?;
+    let res = sqlx::query(
+        "UPDATE agents
+         SET trashed_at = NULL, trashed_by = '', trash_reason = '', self_destruct_requested_at = NULL, disabled = FALSE
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("endpoint not found".into()));
+    }
     invalidate_agent_auth_cache(&state, &id).await;
-    sqlx::query("DELETE FROM agents WHERE id = $1")
-        .bind(&id)
-        .execute(&state.db)
-        .await?;
-    audit(&state, &claims.username, "agent.delete", &id).await;
-    state.broadcast(json!({"type": "agent_deleted", "agent_id": id}));
+    audit(&state, &claims.username, "agent.restore", &id).await;
+    state.broadcast(json!({"type": "agent_updated", "agent_id": id}));
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteAgentQuery {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Permanently decommission a device:
+/// - Default (`force=false`): queues remote agent self-destruct; when the agent checks in, it uninstalls
+///   itself permanently, confirms back, and the server deletes the DB record.
+/// - `force=true`: immediately removes the DB record (for dead/reformatted machines that won't come online).
+pub async fn delete_agent(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteAgentQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    require_admin(&claims)?;
+    invalidate_agent_auth_cache(&state, &id).await;
+    if q.force {
+        sqlx::query("DELETE FROM agents WHERE id = $1")
+            .bind(&id)
+            .execute(&state.db)
+            .await?;
+        audit(&state, &claims.username, "agent.delete.force", &id).await;
+        state.broadcast(json!({"type": "agent_deleted", "agent_id": id}));
+        return Ok(Json(json!({"ok": true, "mode": "deleted"})));
+    }
+
+    let now = openendpoint_common::now_ms();
+    let res = sqlx::query(
+        "UPDATE agents
+         SET trashed_at = COALESCE(trashed_at, $1),
+             trashed_by = CASE WHEN trashed_by = '' THEN $2 ELSE trashed_by END,
+             disabled = TRUE,
+             self_destruct_requested_at = $1
+         WHERE id = $3",
+    )
+    .bind(now)
+    .bind(&claims.username)
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("endpoint not found".into()));
+    }
+    invalidate_agent_auth_cache(&state, &id).await;
+    audit(&state, &claims.username, "agent.self_destruct.requested", &id).await;
+    state.broadcast(json!({"type": "agent_updated", "agent_id": id}));
+    Ok(Json(json!({
+        "ok": true,
+        "mode": "self_destruct_pending",
+        "message": "Self-destruct signal queued — agent will uninstall itself permanently on next check-in."
+    })))
+}
+
+/// Background sweeper: automatically issues self-destruct to any trashed device that has stayed
+/// in Trash longer than `trash_auto_destruct_days` (when > 0).
+pub async fn sweep_trashed_auto_destruct(state: &SharedState) -> Result<u64, sqlx::Error> {
+    let days = crate::state::get_u64(state, "trash_auto_destruct_days", 30).await;
+    if days == 0 {
+        return Ok(0);
+    }
+    let now = openendpoint_common::now_ms();
+    let cutoff = now - (days as i64) * 86_400_000;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "UPDATE agents
+         SET self_destruct_requested_at = $1
+         WHERE trashed_at IS NOT NULL
+           AND trashed_at <= $2
+           AND self_destruct_requested_at IS NULL
+         RETURNING id, name",
+    )
+    .bind(now)
+    .bind(cutoff)
+    .fetch_all(&state.db)
+    .await?;
+
+    let count = rows.len() as u64;
+    for (id, name) in rows {
+        invalidate_agent_auth_cache(state, &id).await;
+        audit(
+            state,
+            "system",
+            "agent.self_destruct.auto",
+            &format!("{name} (trashed > {days}d)"),
+        )
+        .await;
+        state.broadcast(json!({"type": "agent_updated", "agent_id": id}));
+    }
+    Ok(count)
 }
 
 pub async fn push_update(

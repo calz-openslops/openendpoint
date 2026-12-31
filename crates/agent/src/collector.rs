@@ -353,6 +353,7 @@ impl Collector {
             }));
         }
 
+        let computer_model = collect_computer_model();
         let storage_drives = collect_storage_drives();
         let monitors = collect_monitors();
         let gpu_model = self
@@ -364,6 +365,7 @@ impl Collector {
 
         HardwareInventory {
             mac_addresses,
+            computer_model,
             cpu_model,
             gpu_model,
             ram_detail,
@@ -514,7 +516,7 @@ $out | ConvertTo-Json -Compress -Depth 4
         if trimmed.is_empty() {
             return Vec::new();
         }
-        match serde_json::from_str::<Value>(trimmed) {
+        let mut drives: Vec<StorageDriveTelemetry> = match serde_json::from_str::<Value>(trimmed) {
             Ok(Value::Array(arr)) => arr
                 .into_iter()
                 .filter_map(|v| serde_json::from_value::<StorageDriveTelemetry>(v).ok())
@@ -525,7 +527,36 @@ $out | ConvertTo-Json -Compress -Depth 4
                     .unwrap_or_default()
             }
             _ => Vec::new(),
+        };
+
+        // Enrich every internal drive with native Win32 NVMe Health Log / StorageTemperature / ATA SMART IOCTLs
+        // so thermal & lifespan work on all consumer & enterprise NVMe/SATA SSDs & HDDs even when WMI returns null.
+        for d in &mut drives {
+            let is_nvme = d.interface.eq_ignore_ascii_case("nvme")
+                || d.kind.to_ascii_lowercase().contains("nvme");
+            let native = crate::smart::read_windows_drive_smart(&d.id, is_nvme);
+            if let Some(t) = native.temp_c {
+                d.temp_c = Some(round1(t));
+            }
+            if let Some(l) = native.lifespan_pct {
+                d.lifespan_pct = Some(round1(l));
+            }
+            if d.power_on_hours.is_none() {
+                d.power_on_hours = native.power_on_hours;
+            }
+            if d.io_errors.is_none() {
+                d.io_errors = native.io_errors;
+            }
+            if let Some(hs) = native.health_status {
+                if d.health_status.is_empty()
+                    || d.health_status.eq_ignore_ascii_case("unknown")
+                    || hs != "Healthy"
+                {
+                    d.health_status = hs;
+                }
+            }
         }
+        drives
     }
 
     #[cfg(target_os = "linux")]
@@ -689,7 +720,7 @@ $out | ConvertTo-Json -Compress -Depth 4
 
     #[cfg(target_os = "linux")]
     fn linux_drive_smart(&mut self, dev_name: &str) -> LinuxSmartInfo {
-        const TTL: Duration = Duration::from_secs(600);
+        const TTL: Duration = Duration::from_secs(60);
         if let Some((at, info)) = self.linux_smart_cache.get(dev_name) {
             if at.elapsed() < TTL {
                 return info.clone();
@@ -1079,6 +1110,220 @@ fn collect_gpu_model() -> Option<String> {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn collect_gpu_model() -> Option<String> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Computer / Motherboard Model Auto-Detection (for Tool 3 Inventory)
+// ---------------------------------------------------------------------------
+
+fn clean_model_token(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 2 {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    const PLACEHOLDERS: &[&str] = &[
+        "system product name",
+        "system manufacturer",
+        "system version",
+        "to be filled by o.e.m.",
+        "to be filled by oem",
+        "default string",
+        "not specified",
+        "not available",
+        "not applicable",
+        "none",
+        "n/a",
+        "unknown",
+        "sku",
+        "oem",
+        "invalid",
+        "desktop",
+        "chassis",
+        "baseboard",
+        "base board",
+        "type1productconfigid",
+        "00000000",
+    ];
+    if PLACEHOLDERS.iter().any(|p| low == *p) || low.contains("to be filled by o.e.m") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn normalize_vendor(raw: &str) -> Option<String> {
+    let s = clean_model_token(raw)?;
+    let low = s.to_ascii_lowercase();
+    let short = if low.contains("asustek") || low == "asus" {
+        "ASUS"
+    } else if low.contains("micro-star") || low == "msi" {
+        "MSI"
+    } else if low.contains("gigabyte") {
+        "Gigabyte"
+    } else if low.contains("asrock") {
+        "ASRock"
+    } else if low.contains("dell") {
+        "Dell"
+    } else if low.contains("lenovo") {
+        "Lenovo"
+    } else if low.contains("hewlett-packard") || low == "hp" || low.starts_with("hp ") {
+        "HP"
+    } else if low.contains("acer") {
+        "Acer"
+    } else if low.contains("apple") {
+        "Apple"
+    } else if low.contains("microsoft") {
+        "Microsoft"
+    } else if low.contains("supermicro") {
+        "Supermicro"
+    } else if low.contains("intel") {
+        "Intel"
+    } else if low.contains("framework") {
+        "Framework"
+    } else if low.contains("razer") {
+        "Razer"
+    } else if low.contains("samsung") {
+        "Samsung"
+    } else if low.contains("toshiba") || low.contains("dynabook") {
+        "Dynabook"
+    } else if low.contains("fujitsu") {
+        "Fujitsu"
+    } else if low.contains("huawei") {
+        "Huawei"
+    } else if low.contains("vmware") {
+        "VMware"
+    } else if low.contains("qemu") {
+        "QEMU"
+    } else {
+        return Some(s);
+    };
+    Some(short.to_string())
+}
+
+fn format_computer_model(
+    sys_vendor: Option<&str>,
+    sys_model: Option<&str>,
+    sys_version: Option<&str>,
+    board_vendor: Option<&str>,
+    board_model: Option<&str>,
+) -> Option<String> {
+    let sv = sys_vendor.and_then(normalize_vendor);
+    let sm = sys_model.and_then(clean_model_token);
+    let sver = sys_version.and_then(clean_model_token);
+
+    // Lenovo laptops/desktops put the human model ("ThinkPad T14 Gen 3") in product_version
+    // while product_name is an opaque SKU ("21AH001CUS").
+    let best_sys_model = match (sv.as_deref(), sm.as_deref(), sver.as_deref()) {
+        (Some("Lenovo"), _, Some(ver))
+            if ver.to_ascii_lowercase().starts_with("think")
+                || ver.to_ascii_lowercase().starts_with("idea")
+                || ver.to_ascii_lowercase().starts_with("yoga")
+                || ver.to_ascii_lowercase().starts_with("legion") =>
+        {
+            Some(ver.to_string())
+        }
+        (_, Some(m), _) => Some(m.to_string()),
+        _ => None,
+    };
+
+    let combine = |vendor: Option<String>, model: String| -> String {
+        match vendor {
+            Some(v) => {
+                let vl = v.to_ascii_lowercase();
+                let ml = model.to_ascii_lowercase();
+                if ml == vl || ml.starts_with(&format!("{vl} ")) || ml.starts_with(&format!("{vl}-")) {
+                    model
+                } else {
+                    format!("{v} {model}")
+                }
+            }
+            None => model,
+        }
+    };
+
+    let bv = board_vendor.and_then(normalize_vendor);
+    let bm = board_model.and_then(clean_model_token);
+
+    // MSI custom boards often put cryptic "MS-7D75" in ComputerSystem.Model while BaseBoard.Product
+    // has the real name like "MAG B650 TOMAHAWK WIFI (MS-7D75)".
+    if let (Some(m), Some(b)) = (best_sys_model.as_deref(), bm.as_deref()) {
+        if m.to_ascii_uppercase().starts_with("MS-") && b.len() > m.len() {
+            return Some(combine(bv.or(sv), b.to_string()));
+        }
+    }
+
+    if let Some(m) = best_sys_model {
+        return Some(combine(sv, m));
+    }
+
+    // Custom-built desktop fallback: use motherboard vendor + board product name
+    if let Some(b) = bm {
+        return Some(combine(bv.or(sv), b));
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn collect_computer_model() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$cs = Get-CimInstance Win32_ComputerSystem | Select-Object -First 1
+$csp = Get-CimInstance Win32_ComputerSystemProduct | Select-Object -First 1
+$bb = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+@{
+  sv = if ($cs) { "$($cs.Manufacturer)" } else { '' }
+  sm = if ($cs) { "$($cs.Model)" } else { '' }
+  sver = if ($csp) { "$($csp.Version)" } else { '' }
+  bv = if ($bb) { "$($bb.Manufacturer)" } else { '' }
+  bm = if ($bb) { "$($bb.Product)" } else { '' }
+} | ConvertTo-Json -Compress
+"#;
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    format_computer_model(
+        v.get("sv").and_then(|x| x.as_str()),
+        v.get("sm").and_then(|x| x.as_str()),
+        v.get("sver").and_then(|x| x.as_str()),
+        v.get("bv").and_then(|x| x.as_str()),
+        v.get("bm").and_then(|x| x.as_str()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn collect_computer_model() -> Option<String> {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let sv = read("/sys/class/dmi/id/sys_vendor");
+    let sm = read("/sys/class/dmi/id/product_name");
+    let sver = read("/sys/class/dmi/id/product_version");
+    let bv = read("/sys/class/dmi/id/board_vendor");
+    let bm = read("/sys/class/dmi/id/board_name");
+    format_computer_model(
+        sv.as_deref(),
+        sm.as_deref(),
+        sver.as_deref(),
+        bv.as_deref(),
+        bm.as_deref(),
+    )
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn collect_computer_model() -> Option<String> {
     None
 }
 
@@ -1801,8 +2046,21 @@ fn read_linux_diskstats_map() -> HashMap<String, (u64, u64, u64)> {
 
 #[cfg(target_os = "linux")]
 fn read_linux_drive_hwmon_temp(block_dir: &std::path::Path) -> Option<f64> {
-    for sub in ["device/hwmon", "device/device/hwmon"] {
-        let Ok(hwmons) = std::fs::read_dir(block_dir.join(sub)) else {
+    let mut candidates = vec![
+        block_dir.join("device/hwmon"),
+        block_dir.join("device/device/hwmon"),
+    ];
+    if let Some(name) = block_dir.file_name().and_then(|n| n.to_str()) {
+        if name.starts_with("nvme") {
+            let ctrl = name
+                .find('n')
+                .and_then(|pos| name[pos + 1..].find('n').map(|p2| &name[..pos + 1 + p2]))
+                .unwrap_or(name);
+            candidates.push(std::path::PathBuf::from(format!("/sys/class/nvme/{ctrl}/hwmon")));
+        }
+    }
+    for dir in candidates {
+        let Ok(hwmons) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in hwmons.flatten() {
@@ -1818,6 +2076,20 @@ fn read_linux_drive_hwmon_temp(block_dir: &std::path::Path) -> Option<f64> {
 
 #[cfg(target_os = "linux")]
 fn probe_linux_smart(dev_name: &str) -> LinuxSmartInfo {
+    // 1) Pure-Rust native kernel IOCTL (NVME_IOCTL_ADMIN_CMD / SG_IO ATA PASS-THROUGH) — works with zero smartctl!
+    let native = crate::smart::read_linux_drive_smart_native(dev_name);
+    let mut out_info = LinuxSmartInfo {
+        temp_c: native.temp_c,
+        lifespan_pct: native.lifespan_pct,
+        health_status: native.health_status.unwrap_or_default(),
+        power_on_hours: native.power_on_hours,
+        io_errors: native.io_errors,
+    };
+    if out_info.temp_c.is_some() && out_info.lifespan_pct.is_some() {
+        return out_info;
+    }
+
+    // 2) Fallback: smartctl -A -H -j if installed (handles RAID / HBA / SAS controllers)
     let dev_path = format!("/dev/{dev_name}");
     if let Ok(out) = std::process::Command::new("smartctl")
         .args(["-A", "-H", "-j", &dev_path])
@@ -1839,15 +2111,17 @@ fn probe_linux_smart(dev_name: &str) -> LinuxSmartInfo {
                 .pointer("/nvme_smart_health_information_log/media_errors")
                 .and_then(|x| x.as_u64());
             let mut lifespan_pct = pct_used.map(|u| (100.0 - u).clamp(0.0, 100.0));
+            let mut hdd_bad_sectors: Option<u64> = None;
             if lifespan_pct.is_none() {
                 if let Some(attrs) = v
                     .pointer("/ata_smart_attributes/table")
                     .and_then(|x| x.as_array())
                 {
+                    let mut bad = 0u64;
+                    let mut saw_bad_attr = false;
                     for attr in attrs {
                         let id = attr.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
-                        // Common SSD life-remaining SMART IDs: 231 (SSD Life Left), 233 (Media Wearout), 202 (Percent Lifetime)
-                        if matches!(id, 231 | 233 | 202 | 177) {
+                        if matches!(id, 231 | 233 | 202 | 177 | 169 | 230) {
                             if let Some(val) = attr.get("value").and_then(|x| x.as_f64()) {
                                 if (0.0..=100.0).contains(&val) {
                                     lifespan_pct = Some(val);
@@ -1855,7 +2129,27 @@ fn probe_linux_smart(dev_name: &str) -> LinuxSmartInfo {
                                 }
                             }
                         }
+                        if matches!(id, 5 | 187 | 197 | 198) {
+                            saw_bad_attr = true;
+                            bad = bad.saturating_add(
+                                attr.pointer("/raw/value").and_then(|x| x.as_u64()).unwrap_or(0),
+                            );
+                        }
                     }
+                    if saw_bad_attr {
+                        hdd_bad_sectors = Some(bad);
+                    }
+                }
+            }
+            if lifespan_pct.is_none() {
+                if let Some(bad) = hdd_bad_sectors {
+                    lifespan_pct = Some(if bad == 0 {
+                        100.0
+                    } else if bad <= 5 {
+                        100.0 - (bad as f64 * 5.0)
+                    } else {
+                        (75.0 - ((bad - 5).min(70) as f64)).max(5.0)
+                    });
                 }
             }
             let health_status = match passed {
@@ -1863,16 +2157,24 @@ fn probe_linux_smart(dev_name: &str) -> LinuxSmartInfo {
                 Some(false) => "Unhealthy".into(),
                 None => String::new(),
             };
-            return LinuxSmartInfo {
-                temp_c,
-                lifespan_pct,
-                health_status,
-                power_on_hours: poh,
-                io_errors: media_errs,
-            };
+            if out_info.temp_c.is_none() {
+                out_info.temp_c = temp_c;
+            }
+            if out_info.lifespan_pct.is_none() {
+                out_info.lifespan_pct = lifespan_pct;
+            }
+            if out_info.health_status.is_empty() {
+                out_info.health_status = health_status;
+            }
+            if out_info.power_on_hours.is_none() {
+                out_info.power_on_hours = poh;
+            }
+            if out_info.io_errors.is_none() {
+                out_info.io_errors = media_errs.or(hdd_bad_sectors);
+            }
         }
     }
-    LinuxSmartInfo::default()
+    out_info
 }
 
 #[cfg(target_os = "linux")]
@@ -1912,4 +2214,47 @@ fn disk_io_totals() -> Option<(u64, u64)> {
 #[cfg(not(target_os = "linux"))]
 fn disk_io_totals() -> Option<(u64, u64)> {
     None
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn formats_branded_and_custom_models() {
+        assert_eq!(
+            format_computer_model(Some("Dell Inc."), Some("OptiPlex 7010"), None, None, None).as_deref(),
+            Some("Dell OptiPlex 7010")
+        );
+        assert_eq!(
+            format_computer_model(Some("HP"), Some("HP ProBook 450 G9"), None, None, None).as_deref(),
+            Some("HP ProBook 450 G9")
+        );
+        assert_eq!(
+            format_computer_model(Some("LENOVO"), Some("21AH001CUS"), Some("ThinkPad T14 Gen 3"), None, None).as_deref(),
+            Some("Lenovo ThinkPad T14 Gen 3")
+        );
+        assert_eq!(
+            format_computer_model(
+                Some("System manufacturer"),
+                Some("System Product Name"),
+                Some("To be filled by O.E.M."),
+                Some("ASUSTeK COMPUTER INC."),
+                Some("ROG STRIX B650E-F GAMING WIFI"),
+            )
+            .as_deref(),
+            Some("ASUS ROG STRIX B650E-F GAMING WIFI")
+        );
+        assert_eq!(
+            format_computer_model(
+                Some("Micro-Star International Co., Ltd."),
+                Some("MS-7D75"),
+                None,
+                Some("Micro-Star International Co., Ltd."),
+                Some("MAG B650 TOMAHAWK WIFI (MS-7D75)"),
+            )
+            .as_deref(),
+            Some("MSI MAG B650 TOMAHAWK WIFI (MS-7D75)")
+        );
+    }
 }

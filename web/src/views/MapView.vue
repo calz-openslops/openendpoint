@@ -32,6 +32,13 @@ const showMissingModal = ref(false)
 const missingNote = ref('')
 const savingMissing = ref(false)
 
+// Manual Coordinates / Exact Pin Modal (ideal for stationary Linux desktops & servers without GPS)
+const showCoordModal = ref(false)
+const coordInput = ref('')
+const coordLabel = ref('')
+const savingCoord = ref(false)
+const pinningBrowser = ref(false)
+
 const mapEl = ref<HTMLElement | null>(null)
 let map: L.Map | null = null
 let tileLayer: L.TileLayer | null = null
@@ -68,7 +75,7 @@ const stats = computed(() => ({
 
 function sourceLabel(src: string): string {
   if (src === 'gps' || src === 'os_location' || src === 'wifi') return 'GPS / OS'
-  if (src === 'ip') return 'IP Geo'
+  if (src === 'ip') return 'IP Estimate'
   if (src === 'manual') return 'Manual Pin'
   return 'No location'
 }
@@ -303,6 +310,80 @@ async function locateViaIp() {
 function startPickPin() {
   if (!selectedDevice.value) return
   pickingPin.value = !pickingPin.value
+}
+
+function openCoordModal() {
+  const d = selectedDevice.value
+  if (!d) return
+  coordInput.value = d.last_lat !== null && d.last_lng !== null ? `${d.last_lat.toFixed(6)}, ${d.last_lng.toFixed(6)}` : ''
+  coordLabel.value = d.location_source === 'manual' ? d.location_label : (d.location || '')
+  showCoordModal.value = true
+}
+
+async function saveManualCoords() {
+  const d = selectedDevice.value
+  if (!d) return
+  const parts = coordInput.value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+  const lat = Number(parts[0])
+  const lng = Number(parts[1])
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    toast('Enter valid coordinates like: 11.5861, 104.9102', 'error')
+    return
+  }
+  savingCoord.value = true
+  try {
+    await api(`/map/devices/${d.id}/location`, {
+      method: 'PATCH',
+      body: { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)), label: coordLabel.value.trim() },
+    })
+    toast(`Locked exact location pin for "${d.name}"`)
+    showCoordModal.value = false
+    await load(true)
+    if (map) map.flyTo([lat, lng], 15, { duration: 0.6 })
+  } catch (e: any) {
+    toast(e?.message || 'Failed to save coordinates', 'error')
+  } finally {
+    savingCoord.value = false
+  }
+}
+
+function pinUsingBrowserLocation() {
+  const d = selectedDevice.value
+  if (!d) return
+  if (!('geolocation' in navigator)) {
+    toast('Browser geolocation is unavailable — use Pin on Map or Enter Coords instead', 'error')
+    return
+  }
+  pinningBrowser.value = true
+  navigator.geolocation.getCurrentPosition(
+    async (pos) => {
+      try {
+        const lat = Number(pos.coords.latitude.toFixed(6))
+        const lng = Number(pos.coords.longitude.toFixed(6))
+        await api(`/map/devices/${d.id}/location`, {
+          method: 'PATCH',
+          body: { lat, lng, label: '' },
+        })
+        toast(`Locked "${d.name}" to your current location`)
+        await load(true)
+        if (map) map.flyTo([lat, lng], 15, { duration: 0.6 })
+      } catch (e: any) {
+        toast(e?.message || 'Failed to save pin', 'error')
+      } finally {
+        pinningBrowser.value = false
+      }
+    },
+    (err) => {
+      pinningBrowser.value = false
+      toast(
+        err.code === 1
+          ? 'Location permission denied (browser GPS requires HTTPS or localhost) — use Pin on Map or Enter Coords.'
+          : 'Could not get browser GPS — use Pin on Map or Enter Coords instead.',
+        'error',
+      )
+    },
+    { enableHighAccuracy: true, timeout: 10_000 },
+  )
 }
 
 async function clearPin() {
@@ -555,7 +636,10 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="selectedDevice.last_lat === null" class="faint" style="font-size: 11.5px; margin-bottom: 10px">
-            Tip: Laptops with Windows Location Services enabled report GPS/Wi-Fi automatically. Devices connecting via your public HTTPS domain also geolocate automatically by IP (100% free), or click <strong>Pin on Map</strong> to mark an office location.
+            Tip: Laptops with Windows Location Services enabled report GPS/Wi-Fi automatically. Stationary desktops/servers without GPS can be locked permanently using <strong>Pin on Map</strong> or <strong>Enter Coords</strong>.
+          </div>
+          <div v-else-if="selectedDevice.location_source === 'ip'" class="faint" style="font-size: 11.5px; margin-bottom: 10px">
+            ISP city-level estimate (±5 km — desktop/server has no GPS hardware). Click <strong>Pin on Map</strong> or <strong>Enter Coords</strong> to lock its exact permanent location.
           </div>
 
           <div class="inline wrap" style="gap: 6px">
@@ -586,6 +670,14 @@ onBeforeUnmount(() => {
 
             <button v-if="operator" class="btn btn-sm" @click="startPickPin">
               <Icon name="mapPin" :size="13" /> {{ pickingPin ? 'Cancel Pin' : 'Pin on Map' }}
+            </button>
+
+            <button v-if="operator" class="btn btn-sm" @click="openCoordModal">
+              <Icon name="edit" :size="13" /> Enter Coords
+            </button>
+
+            <button v-if="operator" class="btn btn-sm" :disabled="pinningBrowser" @click="pinUsingBrowserLocation">
+              <Icon name="mapPin" :size="13" /> {{ pinningBrowser ? 'Locating…' : 'Use My Location' }}
             </button>
 
             <button
@@ -639,6 +731,37 @@ onBeforeUnmount(() => {
         <button class="btn" @click="showMissingModal = false">Cancel</button>
         <button class="btn btn-danger" :disabled="savingMissing" @click="saveMissing(true)">
           {{ savingMissing ? 'Saving…' : 'Activate Missing Watch' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Exact Coordinates Modal -->
+    <Modal
+      :open="showCoordModal"
+      :title="`Set Exact Location · ${selectedDevice?.name || ''}`"
+      subtitle="Lock a stationary desktop or homeserver to its exact coordinates (never overwritten by IP estimates)."
+      width="460px"
+      @close="showCoordModal = false"
+    >
+      <div class="form-grid">
+        <div class="field">
+          <label class="label">Latitude, Longitude (paste directly from Google Maps / OpenStreetMap)</label>
+          <input
+            v-model="coordInput"
+            class="input mono"
+            placeholder="11.586100, 104.910200"
+            @keyup.enter="saveManualCoords"
+          />
+        </div>
+        <div class="field">
+          <label class="label">Place label (optional — auto-detected from OpenStreetMap if blank)</label>
+          <input v-model="coordLabel" class="input" placeholder="e.g. Home Server Rack, Phnom Penh" />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="showCoordModal = false">Cancel</button>
+        <button class="btn btn-primary" :disabled="savingCoord" @click="saveManualCoords">
+          {{ savingCoord ? 'Saving…' : 'Save Exact Pin' }}
         </button>
       </template>
     </Modal>
