@@ -128,6 +128,58 @@ pub struct HardwareInventory {
     pub monitors: Vec<Value>,
 }
 
+/// Live internal storage drive telemetry (motherboard-attached NVMe/SATA/SAS/HDD only; excludes USB/external).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StorageDriveTelemetry {
+    /// Physical disk identifier (e.g. "0", "1", "nvme0n1", "sda")
+    pub id: String,
+    /// Drive model / friendly name
+    pub model: String,
+    /// "M.2 NVMe" | "SSD" | "HDD" | "Drive"
+    pub kind: String,
+    /// "NVMe" | "SATA" | "SAS" | "RAID" | "ATA"
+    pub interface: String,
+    /// Drive letters or mount points (e.g. ["C:"] or ["/", "/home"])
+    #[serde(default)]
+    pub mounts: Vec<String>,
+    /// Physical capacity in bytes
+    #[serde(default)]
+    pub total_bytes: u64,
+    /// Used space across mounted volumes on this drive
+    #[serde(default)]
+    pub used_bytes: u64,
+    /// Total mounted volume size on this drive
+    #[serde(default)]
+    pub volume_total_bytes: u64,
+    /// Usage percentage (0..100)
+    #[serde(default)]
+    pub usage_pct: Option<f64>,
+    /// SMART / NVMe drive temperature in Celsius
+    #[serde(default)]
+    pub temp_c: Option<f64>,
+    /// Remaining lifespan / health percentage (0..100, e.g. 100 - Wear)
+    #[serde(default)]
+    pub lifespan_pct: Option<f64>,
+    /// "Healthy" | "Warning" | "Unhealthy" | "Unknown"
+    #[serde(default)]
+    pub health_status: String,
+    /// Total SMART power-on hours
+    #[serde(default)]
+    pub power_on_hours: Option<u64>,
+    /// Total SMART read + write errors
+    #[serde(default)]
+    pub io_errors: Option<u64>,
+    /// Live read throughput (bytes/sec)
+    #[serde(default)]
+    pub read_bps: Option<f64>,
+    /// Live write throughput (bytes/sec)
+    #[serde(default)]
+    pub write_bps: Option<f64>,
+    /// Live busy / active percentage (0..100)
+    #[serde(default)]
+    pub busy_pct: Option<f64>,
+}
+
 /// Optional device geolocation reported by an agent (built-in Windows/Linux GPS or Wi-Fi Location Services).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceLocation {

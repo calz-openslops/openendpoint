@@ -17,9 +17,30 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
+/// Real client network metadata extracted behind reverse proxies (Caddy / Nginx / Cloudflare).
+pub struct ClientNetwork {
+    pub ip: String,
+    pub proto: String,
+    pub from_proxy: bool,
+    pub host_ip: Option<std::net::IpAddr>,
+}
+
+fn parse_host_ip(headers: &HeaderMap) -> Option<std::net::IpAddr> {
+    let raw = headers.get("host").and_then(|v| v.to_str().ok())?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let host = rest.split(']').next()?;
+        return host.parse().ok();
+    }
+    let host = raw.split(':').next().unwrap_or(raw);
+    host.parse().ok()
+}
+
 /// Extract the agent's real IP and transport protocol behind reverse proxies (Caddy / Nginx / Cloudflare).
-fn extract_client_network(headers: &HeaderMap, peer: SocketAddr) -> (String, String) {
-    let ip = headers
+fn extract_client_network(headers: &HeaderMap, peer: SocketAddr) -> ClientNetwork {
+    let proxy_ip = headers
         .get("cf-connecting-ip")
         .or_else(|| headers.get("x-real-ip"))
         .and_then(|v| v.to_str().ok())
@@ -34,8 +55,10 @@ fn extract_client_network(headers: &HeaderMap, peer: SocketAddr) -> (String, Str
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from)
-        })
-        .unwrap_or_else(|| peer.ip().to_string());
+        });
+
+    let from_proxy = proxy_ip.is_some();
+    let ip = proxy_ip.unwrap_or_else(|| peer.ip().to_string());
 
     let proto = headers
         .get("x-forwarded-proto")
@@ -57,7 +80,12 @@ fn extract_client_network(headers: &HeaderMap, peer: SocketAddr) -> (String, Str
         })
         .unwrap_or_else(|| "http".to_string());
 
-    (ip, proto)
+    ClientNetwork {
+        ip,
+        proto,
+        from_proxy,
+        host_ip: parse_host_ip(headers),
+    }
 }
 
 pub async fn enroll(
@@ -66,7 +94,9 @@ pub async fn enroll(
     headers: HeaderMap,
     Json(body): Json<EnrollRequest>,
 ) -> Result<Json<EnrollResponse>, AppError> {
-    let (client_ip, connected_via) = extract_client_network(&headers, peer);
+    let net = extract_client_network(&headers, peer);
+    let client_ip = net.ip;
+    let connected_via = net.proto;
     let expected = get_setting(&state, "enrollment_key")
         .await?
         .unwrap_or_default();
@@ -244,7 +274,11 @@ pub async fn ingest(
     Json(body): Json<IngestRequest>,
 ) -> Result<Json<IngestResponse>, AppError> {
     let agent = authenticate_agent(&state, &headers).await?;
-    let (client_ip, connected_via) = extract_client_network(&headers, peer);
+    let net = extract_client_network(&headers, peer);
+    let client_ip = net.ip;
+    let connected_via = net.proto;
+    let from_proxy = net.from_proxy;
+    let host_ip = net.host_ip;
     let now = openendpoint_common::now_ms();
 
     let mut samples = body.backlog.clone();
@@ -442,6 +476,21 @@ pub async fn ingest(
             .await;
     }
 
+    // Persist latest internal motherboard storage drive health (usage, thermal, lifespan, I/O; excludes USB)
+    if let Some(drives) = body
+        .metrics
+        .as_ref()
+        .and_then(|m| m.extra.as_ref())
+        .and_then(|e| e.get("storage_drives"))
+        .filter(|v| v.is_array())
+    {
+        let _ = sqlx::query("UPDATE agents SET storage_health = $1 WHERE id = $2")
+            .bind(drives)
+            .bind(&agent.id)
+            .execute(&state.db)
+            .await;
+    }
+
     // Backfill gpu_model from metric telemetry extra.gpu_name so existing v0.4.0 agents populate GPU automatically
     if let Some(gpu_name) = body
         .metrics
@@ -591,6 +640,8 @@ pub async fn ingest(
         body.location.as_ref(),
         &client_ip,
         &connected_via,
+        from_proxy,
+        host_ip,
         now,
     )
     .await;
@@ -967,17 +1018,53 @@ pub async fn report_task_result(
         .await?;
         state.broadcast(json!({ "type": "deployments_changed" }));
     } else {
-        sqlx::query(
+        let action_meta: Option<(String, String, String)> = sqlx::query_as(
             "UPDATE remote_actions SET status = $1, output = $2, updated_at = $3
-             WHERE id = $4 AND agent_id = $5",
+             WHERE id = $4 AND agent_id = $5
+             RETURNING kind, created_by, detail",
         )
         .bind(status)
         .bind(&output)
         .bind(now)
         .bind(&body.id)
         .bind(&agent.id)
-        .execute(&state.db)
+        .fetch_optional(&state.db)
         .await?;
+
+        if let Some((action_kind, actor, detail)) = action_meta {
+            if status == "succeeded" && action_kind == "isolate" {
+                let _ = sqlx::query(
+                    "UPDATE agents
+                     SET network_isolated = TRUE, isolated_at = $1, isolated_by = $2, isolated_reason = $3
+                     WHERE id = $4",
+                )
+                .bind(now)
+                .bind(&actor)
+                .bind(&detail)
+                .bind(&agent.id)
+                .execute(&state.db)
+                .await;
+                state.broadcast(json!({
+                    "type": "agent_updated",
+                    "agent_id": agent.id,
+                    "network_isolated": true,
+                }));
+            } else if status == "succeeded" && action_kind == "unisolate" {
+                let _ = sqlx::query(
+                    "UPDATE agents
+                     SET network_isolated = FALSE, isolated_at = NULL, isolated_by = '', isolated_reason = ''
+                     WHERE id = $1",
+                )
+                .bind(&agent.id)
+                .execute(&state.db)
+                .await;
+                state.broadcast(json!({
+                    "type": "agent_updated",
+                    "agent_id": agent.id,
+                    "network_isolated": false,
+                }));
+            }
+        }
         state.broadcast(json!({ "type": "remote_action", "agent_id": agent.id, "id": body.id }));
     }
     Ok(Json(json!({ "ok": true })))

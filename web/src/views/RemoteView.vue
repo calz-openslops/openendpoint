@@ -1,15 +1,36 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
+import Modal from '../components/Modal.vue'
 import ToolTabs from '../components/ToolTabs.vue'
-import { api } from '../api'
+import { api, apiUpload } from '../api'
 import { toast, copyText } from '../toast'
 import { onLive } from '../live'
-import { canOperate } from '../session'
+import { canOperate, isAdmin } from '../session'
 import { findToolById } from '../tools'
-import { fmtDateTime, initials, relative } from '../utils'
+import { fmtBytes, fmtDateTime, initials, relative } from '../utils'
 import type { Agent } from '../types'
+
+interface QuickPackage {
+  id: string
+  name: string
+  version: string
+  os: string
+  source_type?: string
+  filename?: string
+  install_cmd: string
+}
+
+const SILENT_PRESETS = [
+  { key: 'auto', label: 'Auto-detect silent flags (Recommended)', flags: 'auto' },
+  { key: 'inno', label: 'Inno Setup (.exe) — /VERYSILENT /NORESTART', flags: '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' },
+  { key: 'nsis', label: 'NSIS (.exe) — /S', flags: '/S' },
+  { key: 'wix', label: 'WiX / .NET / MSI Bootstrapper — /quiet /norestart', flags: '/quiet /norestart' },
+  { key: 'installshield', label: 'InstallShield (.exe) — /s /v"/qn /norestart"', flags: '/s /v"/qn /norestart"' },
+  { key: 'msi', label: 'MSI Package (.msi) — /qn /norestart', flags: '/qn /norestart' },
+  { key: 'custom', label: 'Custom flags…', flags: '' },
+]
 
 interface RemoteAction {
   id: string
@@ -44,6 +65,23 @@ const QUICK_LINUX_COMMANDS = [
 const router = useRouter()
 const toolTabs = findToolById('tool4')?.tabs || []
 const operator = computed(() => canOperate())
+const admin = computed(() => isAdmin())
+
+// Quick Deploy Software Modal (opened immediately when clicking Deploy on any computer)
+const showQuickDeploy = ref(false)
+const quickTarget = ref<Agent | null>(null)
+const quickMode = ref<'upload' | 'library' | 'command'>('upload')
+const quickPackages = ref<QuickPackage[]>([])
+const quickFile = ref<File | null>(null)
+const quickPreset = ref('auto')
+const quickBusy = ref(false)
+const quickForm = reactive({
+  name: '',
+  version: '1.0.0',
+  silent_args: '',
+  command: '',
+  selectedPackageId: '',
+})
 
 const computers = ref<Agent[]>([])
 const actions = ref<RemoteAction[]>([])
@@ -63,6 +101,15 @@ const displayMonitor = ref('all')
 const displaySessionActive = ref(false)
 
 let offLive: (() => void) | undefined
+
+// Network Isolation (Block Internet failsafe) modal state
+const showIsolate = ref(false)
+const isolateTarget = ref<Agent | null>(null)
+const isolateReason = ref('')
+const isolatingId = ref('')
+let liveReloadTimer: number | undefined
+
+const isolatedComputers = computed(() => computers.value.filter((c) => c.network_isolated))
 
 const filtered = computed(() =>
   computers.value.filter((c) => {
@@ -108,8 +155,8 @@ const fallbackRdpCmd = computed(() => {
   return activeComputer.value.os.toLowerCase() === 'windows' ? `mstsc /v:${host}` : `xfreerdp /v:${host}`
 })
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const [fleet, act, emerg] = await Promise.all([
       api<{ agents: Agent[] }>('/agents'),
@@ -123,7 +170,7 @@ async function load() {
       activeComputer.value = computers.value.find((c) => c.id === activeComputer.value?.id) || activeComputer.value
     }
   } catch (e: any) {
-    toast(e?.message || 'Failed to load remote endpoints', 'error')
+    if (!quiet) toast(e?.message || 'Failed to load remote endpoints', 'error')
   } finally {
     loading.value = false
   }
@@ -198,22 +245,174 @@ async function queueAction(agent: Agent, kind: string, detail = '') {
       body: { agent_id: agent.id, kind, detail },
     })
     toast(`Queued ${kind} for ${agent.name}`)
-    await load()
+    await load(true)
   } catch (e: any) {
     toast(e?.message || 'Failed to queue action', 'error')
   }
 }
 
+function openIsolateModal(agent: Agent) {
+  isolateTarget.value = agent
+  isolateReason.value = ''
+  showIsolate.value = true
+}
+
+async function confirmIsolate() {
+  if (!isolateTarget.value || !operator.value) return
+  const target = isolateTarget.value
+  isolatingId.value = target.id
+  try {
+    await api('/remote/isolate', {
+      method: 'POST',
+      body: { agent_id: target.id, reason: isolateReason.value.trim() },
+    })
+    toast(`Internet Block queued for ${target.name} — agent will isolate & self-test OpenEndpoint connection`)
+    showIsolate.value = false
+    await load(true)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to queue Internet block', 'error')
+  } finally {
+    isolatingId.value = ''
+  }
+}
+
+async function restoreInternet(agent: Agent) {
+  if (!operator.value) return
+  if (!confirm(`Restore full Internet & LAN access on "${agent.name}"?`)) return
+  isolatingId.value = agent.id
+  try {
+    await api('/remote/unisolate', {
+      method: 'POST',
+      body: { agent_id: agent.id },
+    })
+    toast(`Restore Internet queued for ${agent.name}`)
+    await load(true)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to queue Internet restore', 'error')
+  } finally {
+    isolatingId.value = ''
+  }
+}
+
+async function openQuickDeploy(agent: Agent) {
+  quickTarget.value = agent
+  quickFile.value = null
+  quickPreset.value = 'auto'
+  quickForm.name = ''
+  quickForm.version = '1.0.0'
+  quickForm.silent_args = ''
+  quickForm.command = ''
+  quickForm.selectedPackageId = ''
+  quickMode.value = admin.value ? 'upload' : 'library'
+  showQuickDeploy.value = true
+  try {
+    const res = await api<{ packages: QuickPackage[] }>('/remote/packages')
+    const os = agent.os.toLowerCase()
+    quickPackages.value = res.packages.filter((p) => p.os === 'any' || p.os.toLowerCase() === os)
+    if (!admin.value && quickPackages.value.length) {
+      quickForm.selectedPackageId = quickPackages.value[0].id
+    }
+  } catch {
+    quickPackages.value = []
+  }
+}
+
+function onQuickFileChange(e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0] || null
+  quickFile.value = f
+  if (f && !quickForm.name.trim()) {
+    quickForm.name = f.name.replace(/\.[^.]+$/, '')
+  }
+  if (f && f.name.toLowerCase().endsWith('.msi')) {
+    quickPreset.value = 'msi'
+  }
+}
+
+async function submitQuickDeploy() {
+  if (!quickTarget.value) return
+  quickBusy.value = true
+  try {
+    let packageId = ''
+    if (quickMode.value === 'upload') {
+      if (!quickFile.value) {
+        toast('Choose an installer file (.exe, .msi, .deb, .ps1) first', 'error')
+        return
+      }
+      const preset = SILENT_PRESETS.find((p) => p.key === quickPreset.value)
+      const silentFlags = quickPreset.value === 'custom' ? quickForm.silent_args.trim() : (preset?.flags || 'auto')
+      const fd = new FormData()
+      fd.append('file', quickFile.value)
+      fd.append('name', quickForm.name.trim() || quickFile.value.name)
+      fd.append('version', quickForm.version.trim() || '1.0.0')
+      fd.append('os', quickTarget.value.os.toLowerCase())
+      fd.append('silent_args', silentFlags)
+      fd.append('notes', `Direct silent deploy to ${quickTarget.value.name}`)
+      const up = await apiUpload<{ id: string }>('/remote/packages/upload', fd)
+      packageId = up.id
+    } else if (quickMode.value === 'command') {
+      if (!quickForm.name.trim() || !quickForm.command.trim()) {
+        toast('Enter software name and install command or direct .exe URL', 'error')
+        return
+      }
+      const preset = SILENT_PRESETS.find((p) => p.key === quickPreset.value)
+      const silentFlags = quickPreset.value === 'custom' ? quickForm.silent_args.trim() : (preset?.flags || 'auto')
+      const created = await api<{ id: string }>('/remote/packages', {
+        method: 'POST',
+        body: {
+          name: quickForm.name.trim(),
+          version: quickForm.version.trim() || '1.0.0',
+          os: quickTarget.value.os.toLowerCase(),
+          install_cmd: quickForm.command.trim(),
+          silent_args: silentFlags,
+        },
+      })
+      packageId = created.id
+    } else {
+      if (!quickForm.selectedPackageId) {
+        toast('Select a package from the library first', 'error')
+        return
+      }
+      packageId = quickForm.selectedPackageId
+    }
+
+    await api('/remote/deployments', {
+      method: 'POST',
+      body: { package_id: packageId, agent_ids: [quickTarget.value.id] },
+    })
+    toast(`Silent deployment queued for ${quickTarget.value.name}`)
+    showQuickDeploy.value = false
+    router.push(`/tools/remote/software?agent_id=${quickTarget.value.id}`)
+  } catch (e: any) {
+    toast(e?.message || 'Deployment failed', 'error')
+  } finally {
+    quickBusy.value = false
+  }
+}
+
 onMounted(() => {
-  load()
+  load(false)
   offLive = onLive((event) => {
-    if (['remote_action', 'agent_seen', 'agent_enrolled', 'emergency_broadcast', 'emergency_cleared'].includes(event.type)) {
-      load()
+    // Patch heartbeat timestamps in-place without flickering the table
+    if (event.type === 'agent_seen' && event.agent_id) {
+      const target = computers.value.find((c) => c.id === event.agent_id)
+      if (target) {
+        target.online = !target.disabled
+        target.last_seen = Date.now()
+        return
+      }
+    }
+    if (['remote_action', 'agent_enrolled', 'agent_updated', 'agent_deleted', 'emergency_broadcast', 'emergency_cleared'].includes(event.type)) {
+      clearTimeout(liveReloadTimer)
+      liveReloadTimer = window.setTimeout(() => load(true), 400)
     }
   })
 })
 
-onBeforeUnmount(() => offLive?.())
+onBeforeUnmount(() => {
+  offLive?.()
+  clearTimeout(liveReloadTimer)
+})
 </script>
 
 <template>
@@ -224,7 +423,7 @@ onBeforeUnmount(() => offLive?.())
         <p class="page-sub">PowerShell remote console, Display Portal screen access, and instant endpoint control.</p>
       </div>
       <div class="page-actions">
-        <button class="btn" @click="load"><Icon name="refresh" :size="15" /> Refresh</button>
+        <button class="btn" @click="load(true)"><Icon name="refresh" :size="15" /> Refresh</button>
         <RouterLink to="/tools/remote/emergency" class="btn btn-emergency">
           <Icon name="alert" :size="15" />
           {{ activeEmergencyCount ? `EMERGENCY ACTIVE (${activeEmergencyCount})` : 'Emergency Broadcast' }}
@@ -233,6 +432,30 @@ onBeforeUnmount(() => offLive?.())
     </div>
 
     <ToolTabs :tabs="toolTabs" />
+
+    <!-- Active Network Isolation Alert Strip -->
+    <div v-if="isolatedComputers.length" class="card mb" style="padding: 12px 16px; border-color: var(--crit)">
+      <div class="between wrap" style="gap: 10px">
+        <div class="inline wrap" style="gap: 8px">
+          <span class="badge badge-critical">INTERNET BLOCKED ({{ isolatedComputers.length }})</span>
+          <span style="font-size: 13px; color: var(--text)">
+            <strong>{{ isolatedComputers.map((c) => c.name).join(', ') }}</strong>
+            — all external Internet &amp; LAN traffic blocked; OpenEndpoint management channel active.
+          </span>
+        </div>
+        <div v-if="operator" class="inline wrap" style="gap: 6px">
+          <button
+            v-for="ic in isolatedComputers"
+            :key="ic.id"
+            class="btn btn-sm btn-primary"
+            :disabled="isolatingId === ic.id"
+            @click="restoreInternet(ic)"
+          >
+            <Icon name="check" :size="13" /> Restore {{ ic.name }}
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- Active Interactive Remote Portal Workspace (PowerShell & Display Portal) -->
     <div v-if="activeComputer" class="card mb">
@@ -263,8 +486,24 @@ onBeforeUnmount(() => offLive?.())
               Display Portal
             </button>
           </div>
-          <button class="btn btn-sm" @click="router.push(`/tools/remote/software?agent_id=${activeComputer.id}`)">
+          <button class="btn btn-sm" @click="openQuickDeploy(activeComputer)">
             <Icon name="box" :size="13" /> Deploy Software
+          </button>
+          <button
+            v-if="operator && activeComputer.network_isolated"
+            class="btn btn-sm btn-primary"
+            :disabled="isolatingId === activeComputer.id"
+            @click="restoreInternet(activeComputer)"
+          >
+            <Icon name="check" :size="13" /> Restore Internet
+          </button>
+          <button
+            v-else-if="operator"
+            class="btn btn-sm btn-danger"
+            :disabled="isolatingId === activeComputer.id"
+            @click="openIsolateModal(activeComputer)"
+          >
+            <Icon name="shield" :size="13" /> Block Internet
           </button>
           <button class="btn btn-icon btn-sm" title="Close portal" @click="closePortal">
             <Icon name="x" :size="14" />
@@ -439,10 +678,19 @@ onBeforeUnmount(() => offLive?.())
               </td>
               <td style="text-transform: capitalize">{{ c.os }} · {{ c.arch }}</td>
               <td>
-                <span class="badge" :class="c.online ? 'badge-good' : 'badge-warning'">
-                  <span class="status-dot" :class="{ online: c.online }"></span>
-                  {{ c.online ? 'online' : 'offline' }}
-                </span>
+                <div class="inline wrap" style="gap: 6px">
+                  <span class="badge" :class="c.online ? 'badge-good' : 'badge-warning'">
+                    <span class="status-dot" :class="{ online: c.online }"></span>
+                    {{ c.online ? 'online' : 'offline' }}
+                  </span>
+                  <span
+                    v-if="c.network_isolated"
+                    class="badge badge-critical"
+                    :title="c.isolated_reason || 'Internet traffic blocked; OpenEndpoint channel active'"
+                  >
+                    Isolated
+                  </span>
+                </div>
               </td>
               <td>
                 <div class="cell-actions">
@@ -452,9 +700,27 @@ onBeforeUnmount(() => offLive?.())
                   <button class="btn btn-sm" @click="openPortal(c, 'display')">
                     <Icon name="monitor" :size="13" /> Display Portal
                   </button>
-                  <RouterLink :to="`/tools/remote/software?agent_id=${c.id}`" class="btn btn-sm">
+                  <button class="btn btn-sm" @click="openQuickDeploy(c)">
                     <Icon name="box" :size="13" /> Deploy
-                  </RouterLink>
+                  </button>
+                  <button
+                    v-if="operator && c.network_isolated"
+                    class="btn btn-sm btn-primary"
+                    :disabled="isolatingId === c.id"
+                    title="Re-enable normal Internet & LAN access"
+                    @click="restoreInternet(c)"
+                  >
+                    <Icon name="check" :size="13" /> Restore Internet
+                  </button>
+                  <button
+                    v-else-if="operator"
+                    class="btn btn-sm btn-danger"
+                    :disabled="isolatingId === c.id"
+                    title="Quarantine: block all Internet/LAN traffic except OpenEndpoint server"
+                    @click="openIsolateModal(c)"
+                  >
+                    <Icon name="shield" :size="13" /> Block Internet
+                  </button>
                   <button v-if="operator" class="btn btn-icon btn-sm" title="Lock screen" @click="queueAction(c, 'lock')">
                     <Icon name="lock" :size="13" />
                   </button>
@@ -505,5 +771,152 @@ onBeforeUnmount(() => offLive?.())
         </table>
       </div>
     </div>
+
+    <!-- Immediate Quick Deploy Modal -->
+    <Modal
+      :open="showQuickDeploy"
+      :title="`Deploy Software to ${quickTarget?.name || ''}`"
+      :subtitle="quickTarget ? `${quickTarget.hostname} · ${quickTarget.os} — installs silently in the background via agent` : ''"
+      width="560px"
+      @close="showQuickDeploy = false"
+    >
+      <div class="form-grid">
+        <div class="range-pills">
+          <button v-if="admin" class="range-pill" :class="{ active: quickMode === 'upload' }" @click="quickMode = 'upload'">
+            Upload .exe / .msi
+          </button>
+          <button class="range-pill" :class="{ active: quickMode === 'library' }" @click="quickMode = 'library'">
+            Saved Library ({{ quickPackages.length }})
+          </button>
+          <button v-if="admin" class="range-pill" :class="{ active: quickMode === 'command' }" @click="quickMode = 'command'">
+            Winget / Direct URL
+          </button>
+        </div>
+
+        <template v-if="quickMode === 'upload'">
+          <div class="field">
+            <label class="label">Installer file (.exe, .msi, .deb, .ps1, .sh — up to 250 MB)</label>
+            <input type="file" class="input" @change="onQuickFileChange" />
+            <div v-if="quickFile" class="faint mono mt-sm" style="font-size: 11.5px">
+              {{ quickFile.name }} · {{ fmtBytes(quickFile.size, 1) }}
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label class="label">Software name</label>
+              <input v-model="quickForm.name" class="input" placeholder="e.g. 7-Zip, Chrome, VPN Client" />
+            </div>
+            <div class="field">
+              <label class="label">Version</label>
+              <input v-model="quickForm.version" class="input" placeholder="1.0.0" />
+            </div>
+          </div>
+          <div class="field">
+            <label class="label">Silent install mode</label>
+            <select v-model="quickPreset" class="select">
+              <option v-for="p in SILENT_PRESETS" :key="p.key" :value="p.key">{{ p.label }}</option>
+            </select>
+          </div>
+          <div v-if="quickPreset === 'custom'" class="field">
+            <label class="label">Custom silent flags</label>
+            <input v-model="quickForm.silent_args" class="input mono" placeholder="/S  or  /VERYSILENT /NORESTART  or  /qn" />
+          </div>
+        </template>
+
+        <template v-else-if="quickMode === 'library'">
+          <div v-if="!quickPackages.length" class="empty" style="padding: 20px">
+            No saved packages for {{ quickTarget?.os }} yet. Switch to <strong>Upload .exe / .msi</strong> or <strong>Winget / Direct URL</strong> above.
+          </div>
+          <div v-else style="display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow: auto">
+            <label
+              v-for="p in quickPackages"
+              :key="p.id"
+              class="check"
+              style="padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; justify-content: space-between"
+            >
+              <span class="inline">
+                <input v-model="quickForm.selectedPackageId" type="radio" :value="p.id" />
+                <span style="font-weight: 600; color: var(--text)">{{ p.name }}</span>
+                <span class="mono faint">v{{ p.version }}</span>
+              </span>
+              <span class="badge badge-neutral">{{ p.filename || p.source_type || 'command' }}</span>
+            </label>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="form-row">
+            <div class="field">
+              <label class="label">Software name</label>
+              <input v-model="quickForm.name" class="input" placeholder="e.g. 7-Zip" />
+            </div>
+            <div class="field">
+              <label class="label">Version</label>
+              <input v-model="quickForm.version" class="input" placeholder="1.0.0" />
+            </div>
+          </div>
+          <div class="field">
+            <label class="label">Command or direct .exe / .msi URL</label>
+            <input
+              v-model="quickForm.command"
+              class="input mono"
+              placeholder="winget install --id 7zip.7zip -e --silent   or   https://.../setup.exe"
+            />
+          </div>
+        </template>
+      </div>
+      <template #footer>
+        <RouterLink
+          :to="quickTarget ? `/tools/remote/software?agent_id=${quickTarget.id}` : '/tools/remote/software'"
+          class="btn"
+          style="margin-right: auto"
+          @click="showQuickDeploy = false"
+        >
+          Full Software Library
+        </RouterLink>
+        <button class="btn" @click="showQuickDeploy = false">Cancel</button>
+        <button class="btn btn-primary" :disabled="quickBusy" @click="submitQuickDeploy">
+          <span v-if="quickBusy" class="spinner"></span>
+          <Icon v-else name="play" :size="13" />
+          {{ quickBusy ? 'Deploying…' : 'Deploy Silently Now' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Block Internet / Network Isolation Failsafe Modal -->
+    <Modal
+      :open="showIsolate"
+      :title="`Block Internet on ${isolateTarget?.name || ''}`"
+      subtitle="Failsafe quarantine: immediately cuts off attackers, C2, and all Internet/LAN traffic while keeping OpenEndpoint connected."
+      width="520px"
+      @close="showIsolate = false"
+    >
+      <div class="form-grid">
+        <div style="padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: 12.5px; line-height: 1.6">
+          <strong>Built-in safety checks:</strong>
+          <ul style="margin: 6px 0 0; padding-left: 18px">
+            <li>Blocks all other inbound &amp; outbound traffic (browsers, malware, RATs, RDP, SMB).</li>
+            <li>Preserves <strong>OpenEndpoint HTTPS / HTTP</strong> agent channel + DNS so you can still run PowerShell and click <strong>Restore Internet</strong> anytime.</li>
+            <li>Runs an immediate live <code>/api/health</code> self-test after isolating — if the server cannot be reached, the firewall <strong>rolls back automatically</strong>.</li>
+            <li>Local backstop: running <code>openendpoint-agent unisolate</code> on the machine also restores access.</li>
+          </ul>
+        </div>
+        <div class="field">
+          <label class="label">Incident reason (optional)</label>
+          <input
+            v-model="isolateReason"
+            class="input"
+            placeholder="e.g. Suspected malware / unauthorized remote access"
+            @keyup.enter="confirmIsolate"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="showIsolate = false">Cancel</button>
+        <button class="btn btn-danger" :disabled="Boolean(isolatingId)" @click="confirmIsolate">
+          <Icon name="shield" :size="14" /> Block Internet Now
+        </button>
+      </template>
+    </Modal>
   </div>
 </template>

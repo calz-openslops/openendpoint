@@ -42,6 +42,22 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const installOS = ref<'linux' | 'windows'>('linux')
 const password = reactive({ current: '', next: '', confirm: '' })
 
+// Optional 2FA (Google Authenticator / TOTP) state
+const twoFaStatus = reactive<{ enabled: boolean; enabledAt: number | null; recoveryRemaining: number }>({
+  enabled: false,
+  enabledAt: null,
+  recoveryRemaining: 0,
+})
+const show2FaSetup = ref(false)
+const twoFaLoading = ref(false)
+const twoFaSetupData = ref<{ secret: string; otpauth_uri: string; qr_svg: string; issuer: string } | null>(null)
+const twoFaVerifyCode = ref('')
+const twoFaRecoveryCodes = ref<string[]>([])
+const show2FaDisable = ref(false)
+const disable2FaForm = reactive({ password: '', code: '' })
+const show2FaRegen = ref(false)
+const regen2FaCode = ref('')
+
 const users = ref<User[]>([])
 const loadingUsers = ref(false)
 const showUser = ref(false)
@@ -487,6 +503,120 @@ async function deleteUser(user: User) {
   }
 }
 
+async function resetUser2Fa(user: User) {
+  if (!admin.value) return
+  if (!confirm(`Reset Two-Factor Authentication for "${user.username}"? They will be able to sign in with just their password until they re-enable 2FA.`)) return
+  try {
+    await api(`/users/${user.id}/reset-2fa`, { method: 'POST' })
+    toast(`2FA reset for ${user.username}`)
+    loadUsers()
+    if (user.id === session.user?.id) load2FaStatus()
+  } catch (e: any) {
+    toast(e?.message || 'Reset failed', 'error')
+  }
+}
+
+async function load2FaStatus() {
+  try {
+    const me = await api<{ totp_enabled?: boolean; totp_enabled_at?: number | null; recovery_remaining?: number }>('/me')
+    twoFaStatus.enabled = Boolean(me.totp_enabled)
+    twoFaStatus.enabledAt = me.totp_enabled_at ?? null
+    twoFaStatus.recoveryRemaining = me.recovery_remaining ?? 0
+  } catch {
+    /* ignore */
+  }
+}
+
+async function start2FaSetup() {
+  twoFaLoading.value = true
+  twoFaVerifyCode.value = ''
+  twoFaRecoveryCodes.value = []
+  twoFaSetupData.value = null
+  try {
+    const res = await api<{ secret: string; otpauth_uri: string; qr_svg: string; issuer: string }>('/auth/2fa/setup', {
+      method: 'POST',
+    })
+    twoFaSetupData.value = res
+    show2FaSetup.value = true
+  } catch (e: any) {
+    toast(e?.message || 'Failed to start 2FA setup', 'error')
+  } finally {
+    twoFaLoading.value = false
+  }
+}
+
+async function confirm2FaSetup() {
+  const code = twoFaVerifyCode.value.trim()
+  if (code.replace(/\D/g, '').length !== 6) {
+    toast('Enter the 6-digit code from Google Authenticator', 'error')
+    return
+  }
+  twoFaLoading.value = true
+  try {
+    const res = await api<{ ok: boolean; recovery_codes: string[] }>('/auth/2fa/verify', {
+      method: 'POST',
+      body: { code },
+    })
+    twoFaRecoveryCodes.value = res.recovery_codes || []
+    toast('Two-Factor Authentication enabled!')
+    await load2FaStatus()
+    if (admin.value) loadUsers()
+  } catch (e: any) {
+    toast(e?.message || 'Invalid 6-digit code', 'error')
+  } finally {
+    twoFaLoading.value = false
+  }
+}
+
+async function submitDisable2Fa() {
+  if (!disable2FaForm.password || !disable2FaForm.code.trim()) {
+    toast('Enter your current password and 6-digit code', 'error')
+    return
+  }
+  twoFaLoading.value = true
+  try {
+    await api('/auth/2fa/disable', {
+      method: 'POST',
+      body: { password: disable2FaForm.password, code: disable2FaForm.code.trim() },
+    })
+    toast('Two-Factor Authentication disabled')
+    show2FaDisable.value = false
+    disable2FaForm.password = ''
+    disable2FaForm.code = ''
+    await load2FaStatus()
+    if (admin.value) loadUsers()
+  } catch (e: any) {
+    toast(e?.message || 'Could not disable 2FA', 'error')
+  } finally {
+    twoFaLoading.value = false
+  }
+}
+
+async function submitRegenRecovery() {
+  const code = regen2FaCode.value.trim()
+  if (code.replace(/\D/g, '').length !== 6) {
+    toast('Enter the current 6-digit authenticator code', 'error')
+    return
+  }
+  twoFaLoading.value = true
+  try {
+    const res = await api<{ ok: boolean; recovery_codes: string[] }>('/auth/2fa/recovery/regenerate', {
+      method: 'POST',
+      body: { code },
+    })
+    twoFaRecoveryCodes.value = res.recovery_codes || []
+    regen2FaCode.value = ''
+    show2FaRegen.value = false
+    show2FaSetup.value = true
+    toast('New recovery codes generated')
+    await load2FaStatus()
+  } catch (e: any) {
+    toast(e?.message || 'Failed to regenerate recovery codes', 'error')
+  } finally {
+    twoFaLoading.value = false
+  }
+}
+
 function roleLabel(role: string) {
   if (role === 'admin') return 'Administrator'
   if (role === 'normal' || role === 'operator') return 'Operator'
@@ -494,6 +624,7 @@ function roleLabel(role: string) {
 }
 
 onMounted(() => {
+  load2FaStatus()
   if (admin.value) {
     load()
     loadVersions()
@@ -505,6 +636,8 @@ onMounted(() => {
         fleetTimer = window.setTimeout(() => loadFleetAgents(true), 900)
       } else if (event.type === 'versions_changed') {
         loadVersions()
+      } else if (event.type === 'users_changed') {
+        loadUsers()
       }
     })
   } else {
@@ -980,10 +1113,10 @@ onBeforeUnmount(() => {
           </div>
           <div class="table-wrap">
             <table class="data">
-              <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Created</th><th>Last sign-in</th><th></th></tr></thead>
+              <thead><tr><th>User</th><th>Role</th><th>2FA</th><th>Status</th><th>Created</th><th>Last sign-in</th><th></th></tr></thead>
               <tbody>
-                <tr v-if="loadingUsers"><td colspan="6"><div class="empty"><span class="spinner"></span> Loading users…</div></td></tr>
-                <tr v-else-if="!users.length"><td colspan="6"><div class="empty"><Icon name="user" /> No users yet.</div></td></tr>
+                <tr v-if="loadingUsers"><td colspan="7"><div class="empty"><span class="spinner"></span> Loading users…</div></td></tr>
+                <tr v-else-if="!users.length"><td colspan="7"><div class="empty"><Icon name="user" /> No users yet.</div></td></tr>
                 <tr v-for="u in users" :key="u.id">
                   <td>
                     <div class="inline" style="gap: 9px">
@@ -992,10 +1125,16 @@ onBeforeUnmount(() => {
                     </div>
                   </td>
                   <td><span class="badge" :class="u.role === 'admin' ? 'badge-good' : u.role === 'guest' ? 'badge-neutral' : 'badge-warning'">{{ roleLabel(u.role) }}</span></td>
+                  <td>
+                    <span class="badge" :class="u.totp_enabled ? 'badge-good' : 'badge-neutral'">
+                      {{ u.totp_enabled ? '2FA On' : 'Off' }}
+                    </span>
+                  </td>
                   <td><span class="badge" :class="u.disabled ? 'badge-critical' : 'badge-good'">{{ u.disabled ? 'suspended' : 'active' }}</span></td>
                   <td class="faint nowrap" style="font-size: 11px">{{ relative(u.created_at) }}</td>
                   <td class="faint nowrap" style="font-size: 11px">{{ u.last_login ? relative(u.last_login) : 'never' }}</td>
                   <td><div class="cell-actions">
+                    <button v-if="u.totp_enabled" class="btn btn-icon btn-sm" title="Reset user 2FA" @click="resetUser2Fa(u)"><Icon name="shield" :size="13" /></button>
                     <button class="btn btn-icon btn-sm" title="Edit user" @click="openEditUser(u)"><Icon name="edit" :size="13" /></button>
                     <button class="btn btn-icon btn-sm" :title="u.disabled ? 'Enable account' : 'Suspend account'" @click="toggleUser(u)"><Icon :name="u.disabled ? 'check' : 'lock'" :size="13" /></button>
                     <button v-if="u.id !== session.user?.id" class="btn btn-icon btn-sm btn-danger" title="Delete user" @click="deleteUser(u)"><Icon name="trash" :size="13" /></button>
@@ -1034,6 +1173,12 @@ onBeforeUnmount(() => {
               <dt>Access</dt><dd>{{ roleLabel(session.user?.role || 'guest') }}</dd>
               <dt>Session</dt><dd>7 day JWT</dd>
               <dt>Password</dt><dd>Argon2 hash</dd>
+              <dt>2FA</dt>
+              <dd>
+                <span class="badge" :class="twoFaStatus.enabled ? 'badge-good' : 'badge-neutral'">
+                  {{ twoFaStatus.enabled ? 'Google Authenticator Active' : 'Optional · Off' }}
+                </span>
+              </dd>
             </div>
             <p class="auth-note mt" style="margin-bottom: 0">{{ admin ? 'You can manage users, settings, rules and agent builds.' : 'Ask an administrator if you need more access.' }}</p>
           </div>
@@ -1050,15 +1195,40 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="card">
-          <div class="card-head"><div><h3 class="card-title">Security notes</h3><p class="card-sub">Operational guidance</p></div></div>
-          <div class="card-body">
-            <div class="legend-list">
-              <div class="legend-row"><span class="badge badge-good">JWT</span><strong>7 day sessions</strong></div>
-              <div class="legend-row"><span class="badge badge-good">Argon2</span><strong>password hashing</strong></div>
-              <div class="legend-row"><span class="badge badge-good">SHA-256</span><strong>agent key hashes</strong></div>
-              <div class="legend-row"><span class="badge badge-warning">TLS</span><strong>terminate at reverse proxy</strong></div>
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Two-Factor Authentication (2FA)</h3>
+              <p class="card-sub">Optional Google Authenticator / TOTP protection</p>
             </div>
-            <p class="auth-note mt">Run OpenEndpoint behind HTTPS (Caddy, nginx or Traefik) whenever agents traverse untrusted networks. Agents support <code>--insecure</code> only for lab certificates; avoid it in production.</p>
+            <span class="badge" :class="twoFaStatus.enabled ? 'badge-good' : 'badge-neutral'">
+              {{ twoFaStatus.enabled ? 'Enabled' : 'Disabled' }}
+            </span>
+          </div>
+          <div class="card-body form-grid">
+            <template v-if="!twoFaStatus.enabled">
+              <p class="faint" style="font-size: 12.5px; margin: 0; line-height: 1.6">
+                Protect remote control and software deployment with a 6-digit code from <strong>Google Authenticator</strong>, Authy, or any TOTP app.
+              </p>
+              <button class="btn btn-primary" :disabled="twoFaLoading" @click="start2FaSetup">
+                <span v-if="twoFaLoading" class="spinner"></span>
+                <Icon v-else name="shield" :size="15" /> Enable Google Authenticator 2FA
+              </button>
+            </template>
+            <template v-else>
+              <div class="kv">
+                <dt>Status</dt><dd style="color: var(--good); font-weight: 600">Protected (RFC 6238 TOTP)</dd>
+                <dt>Enabled</dt><dd>{{ twoFaStatus.enabledAt ? relative(twoFaStatus.enabledAt) : 'Active' }}</dd>
+                <dt>Backup codes</dt><dd>{{ twoFaStatus.recoveryRemaining }} remaining</dd>
+              </div>
+              <div class="inline wrap" style="gap: 8px; margin-top: 6px">
+                <button class="btn btn-sm" @click="regen2FaCode = ''; show2FaRegen = true">
+                  <Icon name="refresh" :size="13" /> Regenerate Backup Codes
+                </button>
+                <button class="btn btn-sm btn-danger" @click="disable2FaForm.password = ''; disable2FaForm.code = ''; show2FaDisable = true">
+                  Disable 2FA
+                </button>
+              </div>
+            </template>
           </div>
         </div>
       </div>
@@ -1106,6 +1276,121 @@ onBeforeUnmount(() => {
         <button class="btn btn-primary" :disabled="uploading" @click="submitUpload">
           <span v-if="uploading" class="spinner"></span>
           <Icon v-else name="upload" :size="15" /> Upload Build
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Enable 2FA / Backup Codes Modal -->
+    <Modal
+      :open="show2FaSetup"
+      :title="twoFaRecoveryCodes.length ? 'Save Your Backup Recovery Codes' : 'Set Up Google Authenticator (2FA)'"
+      :subtitle="twoFaRecoveryCodes.length ? 'Store these one-time codes safely — they will only be shown once.' : 'Scan this QR code in Google Authenticator, Authy, or 1Password.'"
+      width="500px"
+      @close="show2FaSetup = false"
+    >
+      <div v-if="twoFaRecoveryCodes.length" class="form-grid">
+        <p class="faint" style="font-size: 12.5px; margin: 0">
+          If you ever lose your phone, you can sign in using any of these 8 single-use backup codes:
+        </p>
+        <div
+          class="mono"
+          style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; padding: 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: 13.5px; text-align: center"
+        >
+          <div v-for="rc in twoFaRecoveryCodes" :key="rc" style="padding: 4px 0; font-weight: 700">{{ rc }}</div>
+        </div>
+      </div>
+
+      <div v-else-if="twoFaSetupData" class="form-grid">
+        <div style="display: flex; justify-content: center; padding: 12px; background: #ffffff; border-radius: 12px; border: 1px solid var(--line)" v-html="twoFaSetupData.qr_svg"></div>
+        <div class="field">
+          <label class="label">Manual setup key (if you cannot scan the QR code)</label>
+          <div class="inline">
+            <input class="input mono" :value="twoFaSetupData.secret" readonly />
+            <button class="btn btn-icon" title="Copy secret" @click="copyText(twoFaSetupData.secret)">
+              <Icon name="copy" :size="15" />
+            </button>
+          </div>
+        </div>
+        <div class="field">
+          <label class="label">Enter 6-digit code from Google Authenticator to activate</label>
+          <input
+            v-model="twoFaVerifyCode"
+            class="input mono"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            placeholder="123456"
+            style="font-size: 18px; letter-spacing: 0.16em; text-align: center"
+            @keyup.enter="confirm2FaSetup"
+          />
+        </div>
+      </div>
+
+      <template #footer>
+        <template v-if="twoFaRecoveryCodes.length">
+          <button class="btn" @click="copyText(twoFaRecoveryCodes.join('\n'))">
+            <Icon name="copy" :size="14" /> Copy All Codes
+          </button>
+          <button class="btn btn-primary" @click="show2FaSetup = false; twoFaRecoveryCodes = []">Done</button>
+        </template>
+        <template v-else>
+          <button class="btn" @click="show2FaSetup = false">Cancel</button>
+          <button class="btn btn-primary" :disabled="twoFaLoading" @click="confirm2FaSetup">
+            {{ twoFaLoading ? 'Verifying…' : 'Verify & Enable 2FA' }}
+          </button>
+        </template>
+      </template>
+    </Modal>
+
+    <!-- Disable 2FA Modal -->
+    <Modal
+      :open="show2FaDisable"
+      title="Disable Two-Factor Authentication"
+      subtitle="Confirm your password and a current 6-digit authenticator (or recovery) code."
+      width="440px"
+      @close="show2FaDisable = false"
+    >
+      <div class="form-grid">
+        <div class="field">
+          <label class="label">Current password</label>
+          <input v-model="disable2FaForm.password" class="input" type="password" autocomplete="current-password" />
+        </div>
+        <div class="field">
+          <label class="label">Authenticator or recovery code</label>
+          <input v-model="disable2FaForm.code" class="input mono" placeholder="123456" @keyup.enter="submitDisable2Fa" />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="show2FaDisable = false">Cancel</button>
+        <button class="btn btn-danger" :disabled="twoFaLoading" @click="submitDisable2Fa">
+          {{ twoFaLoading ? 'Disabling…' : 'Disable 2FA' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Regenerate Recovery Codes Modal -->
+    <Modal
+      :open="show2FaRegen"
+      title="Regenerate Backup Recovery Codes"
+      subtitle="Previous unused recovery codes will be invalidated."
+      width="440px"
+      @close="show2FaRegen = false"
+    >
+      <div class="form-grid">
+        <div class="field">
+          <label class="label">Current 6-digit Google Authenticator code</label>
+          <input
+            v-model="regen2FaCode"
+            class="input mono"
+            inputmode="numeric"
+            placeholder="123456"
+            @keyup.enter="submitRegenRecovery"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="show2FaRegen = false">Cancel</button>
+        <button class="btn btn-primary" :disabled="twoFaLoading" @click="submitRegenRecovery">
+          {{ twoFaLoading ? 'Generating…' : 'Generate New Codes' }}
         </button>
       </template>
     </Modal>

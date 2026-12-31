@@ -30,12 +30,13 @@ import {
   fmtBps,
   fmtDuration,
   fmtDateTime,
+  fmtNumber,
 } from '../utils'
-import type { Agent, AgentMetricsStats, MetricPoint, MetricStat, PowerReport } from '../types'
+import type { Agent, AgentMetricsStats, MetricPoint, MetricStat, PowerReport, StorageDriveTelemetry } from '../types'
 
 type TimePreset = 'live' | '1h' | '3h' | '8h' | '24h' | '1w' | '1m' | 'custom'
 type ChartKind = 'area' | 'line' | 'bar' | 'step' | 'gauge'
-type MetricPanelKey = 'cpu' | 'ram' | 'gpu' | 'power' | 'thermal' | 'battery'
+type MetricPanelKey = 'cpu' | 'ram' | 'gpu' | 'power' | 'thermal' | 'battery' | 'storage'
 
 const TIME_PRESETS: Array<{ key: TimePreset; label: string; hours?: number }> = [
   { key: 'live', label: 'Live' },
@@ -66,6 +67,7 @@ function loadChartPrefs(): Record<MetricPanelKey, ChartKind> {
     power: 'bar',
     thermal: 'line',
     battery: 'step',
+    storage: 'area',
   }
   try {
     const raw = localStorage.getItem(CHART_PREF_KEY)
@@ -256,6 +258,12 @@ function handleLiveMetric(event: any) {
     const cutoff = Date.now() - 15 * 60_000
     points.value = [...points.value.filter((p) => p.ts >= cutoff), pt]
     if (agent.value) {
+      const nextDrives = Array.isArray(event.extra?.storage_drives)
+        ? (event.extra.storage_drives as StorageDriveTelemetry[])
+        : agent.value.storage_health
+      const diskUsed = typeof event.disk_used === 'number' ? event.disk_used : agent.value.disk_used
+      const diskTotal = typeof event.disk_total === 'number' ? event.disk_total : agent.value.disk_total
+      const diskPct = diskUsed != null && diskTotal && diskTotal > 0 ? (diskUsed / diskTotal) * 100 : agent.value.disk_pct
       agent.value = {
         ...agent.value,
         online: !agent.value.disabled,
@@ -266,14 +274,29 @@ function handleLiveMetric(event: any) {
         cpu_temp_c: pt.cpu_temp_c ?? agent.value.cpu_temp_c,
         gpu_temp_c: pt.gpu_temp_c ?? agent.value.gpu_temp_c,
         system_power_w: pt.system_power_w ?? agent.value.system_power_w,
+        disk_used: diskUsed,
+        disk_total: diskTotal,
+        disk_pct: diskPct,
+        storage_health: nextDrives,
         battery_pct: pt.battery_pct ?? agent.value.battery_pct,
         battery_health_pct: pt.battery_health_pct ?? agent.value.battery_health_pct,
       }
     }
     updatedAt.value = Date.now()
+    // Refresh aggregate stats/power quietly at most once every 45s in live mode (prevents chart flicker)
+    if (!debounce) {
+      debounce = window.setTimeout(() => {
+        debounce = undefined
+        loadData(true)
+      }, 45_000)
+    }
+    return
   }
   clearTimeout(debounce)
-  debounce = window.setTimeout(() => loadData(true), 4000)
+  debounce = window.setTimeout(() => {
+    debounce = undefined
+    loadData(true)
+  }, 6000)
 }
 
 const latest = computed(() => (points.value.length ? points.value[points.value.length - 1] : null))
@@ -298,6 +321,69 @@ const powerStat = computed(() => fallbackStat(points.value.map((p) => p.system_p
 const cpuTempStat = computed(() => fallbackStat(points.value.map((p) => p.cpu_temp_c), stats.value?.cpu_temp_c))
 const gpuTempStat = computed(() => fallbackStat(points.value.map((p) => p.gpu_temp_c), stats.value?.gpu_temp_c))
 const batteryStat = computed(() => fallbackStat(points.value.map((p) => p.battery_pct), stats.value?.battery_pct))
+const diskReadStat = computed(() => fallbackStat(points.value.map((p) => p.disk_read_bps)))
+const diskWriteStat = computed(() => fallbackStat(points.value.map((p) => p.disk_write_bps)))
+
+function isExternalBus(iface?: string) {
+  const s = (iface || '').toLowerCase()
+  return s.includes('usb') || s.includes('removable') || s.includes('sd') || s.includes('mmc')
+}
+
+const storageHealthDrives = computed<StorageDriveTelemetry[]>(() => {
+  const list = agent.value?.storage_health
+  if (!Array.isArray(list)) return []
+  return list.filter((d) => !isExternalBus(d.interface))
+})
+
+const fallbackInternalDrives = computed(() => {
+  const list = agent.value?.storage_drives
+  if (!Array.isArray(list)) return []
+  return list.filter((d) => !isExternalBus(d.interface))
+})
+
+const totalInternalBytes = computed(() => {
+  if (storageHealthDrives.value.length) {
+    return storageHealthDrives.value.reduce((acc, d) => acc + (d.volume_total_bytes || d.total_bytes || 0), 0)
+  }
+  return agent.value?.disk_total || 0
+})
+
+const totalInternalUsedBytes = computed(() => {
+  if (storageHealthDrives.value.length) {
+    const known = storageHealthDrives.value.filter((d) => d.used_bytes != null)
+    if (known.length) return known.reduce((acc, d) => acc + (d.used_bytes || 0), 0)
+  }
+  return agent.value?.disk_used || 0
+})
+
+function storageUsageTone(pct: number | null | undefined) {
+  if (pct == null) return ''
+  if (pct >= 92) return 'crit'
+  if (pct >= 80) return 'warn'
+  return ''
+}
+
+function storageLifespanTone(pct: number | null | undefined) {
+  if (pct == null) return ''
+  if (pct <= 15) return 'crit'
+  if (pct <= 30) return 'warn'
+  return 'good'
+}
+
+function storageTempColor(temp: number | null | undefined) {
+  if (temp == null) return 'var(--muted)'
+  if (temp >= 70) return 'var(--crit)'
+  if (temp >= 55) return 'var(--warn)'
+  return 'var(--text)'
+}
+
+function driveHealthBadge(status: string | null | undefined) {
+  const s = (status || '').toLowerCase()
+  if (s === 'unhealthy' || s === 'critical' || s === 'failed') return 'badge-critical'
+  if (s === 'warning' || s === 'degraded') return 'badge-warning'
+  if (s === 'healthy' || s === 'ok') return 'badge-good'
+  return 'badge-neutral'
+}
 
 const hasBattery = computed(() =>
   agent.value?.battery_pct != null ||
@@ -477,6 +563,30 @@ const batteryOption = computed(() => {
   })
 })
 
+const storageIoOption = computed(() => {
+  const c = getPalette()
+  const peakBps = Math.max(diskReadStat.value.peak || 0, diskWriteStat.value.peak || 0)
+  const useMB = peakBps >= 512 * 1024
+  const divisor = useMB ? 1024 * 1024 : 1024
+  const unit = useMB ? 'MB/s' : 'KB/s'
+  const toUnit = (v: number | null | undefined) => (v == null ? null : v / divisor)
+  const curTotal = ((latest.value?.disk_read_bps || 0) + (latest.value?.disk_write_bps || 0)) / divisor
+  const gaugeMax = Math.max(useMB ? 100 : 1024, Math.ceil((peakBps / divisor) * 1.25))
+  return buildChartOption(chartTypes.storage, {
+    unit,
+    yFormat: (v) => (v >= 100 ? `${v.toFixed(0)}` : `${v.toFixed(1)}`),
+    tooltipFormat: (v) => `${v.toFixed(v >= 100 ? 0 : 1)} ${unit}`,
+    gaugeLabel: `Disk I/O (${unit})`,
+    gaugeValue: curTotal,
+    gaugeMax,
+    gaugeColor: c.primary,
+    series: [
+      { name: 'Read', color: c.primary, values: points.value.map((p) => [p.ts, toUnit(p.disk_read_bps)]) },
+      { name: 'Write', color: c.secondary, values: points.value.map((p) => [p.ts, toUnit(p.disk_write_bps)]) },
+    ],
+  })
+})
+
 watch(id, () => {
   loadData(false)
 })
@@ -487,9 +597,9 @@ onMounted(() => {
   liveOff = onLive((event) => {
     if (event.type === 'metrics' && event.agent_id === id.value) {
       handleLiveMetric(event)
-    } else if (event.type === 'agent_seen' && event.agent_id === id.value) {
-      clearTimeout(debounce)
-      debounce = window.setTimeout(() => loadData(true), 2000)
+    } else if (event.type === 'agent_seen' && event.agent_id === id.value && agent.value) {
+      agent.value.online = !agent.value.disabled
+      agent.value.last_seen = Date.now()
     }
   })
 })
@@ -786,32 +896,202 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Compact Storage & Network Strip -->
-      <div class="grid cols-2">
-        <div class="card" style="padding: 14px 18px">
-          <div class="between">
-            <div class="label" style="margin: 0">Storage</div>
-            <div class="mono" style="font-size: 12.5px">
-              {{ agent.disk_total ? `${fmtBytes(agent.disk_used)} / ${fmtBytes(agent.disk_total)} (${fmtPct(agent.disk_pct)})` : '—' }}
-            </div>
+      <!-- Row 4: Internal Storage Drives (Motherboard-Attached Only) -->
+      <div class="card flush mb">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">Internal Storage Drives</h3>
+            <p class="card-sub">
+              Motherboard-attached NVMe, SATA SSD &amp; HDD health, usage, thermal, lifespan, and live I/O (USB &amp; external drives excluded)
+            </p>
           </div>
-          <div class="progress mt-sm">
-            <div :style="{ width: Math.min(100, agent.disk_pct || 0) + '%' }"></div>
+          <div class="inline" style="gap: 10px">
+            <span v-if="storageHealthDrives.length || fallbackInternalDrives.length" class="badge badge-neutral mono">
+              {{ storageHealthDrives.length || fallbackInternalDrives.length }} internal {{ (storageHealthDrives.length || fallbackInternalDrives.length) === 1 ? 'drive' : 'drives' }}
+            </span>
+            <span v-if="totalInternalBytes > 0" class="faint mono" style="font-size: 12px">
+              {{ fmtBytes(totalInternalUsedBytes, 1) }} / {{ fmtBytes(totalInternalBytes, 1) }}
+            </span>
           </div>
         </div>
 
-        <div class="card" style="padding: 14px 18px">
-          <div class="between">
-            <div class="label" style="margin: 0">Network &amp; Energy Record</div>
-            <div class="mono" style="font-size: 12.5px">
-              ↓ {{ fmtBps(latest?.net_rx_bps ?? agent.net_rx_bps) }} · ↑ {{ fmtBps(latest?.net_tx_bps ?? agent.net_tx_bps) }}
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>Drive</th>
+                <th>Usage</th>
+                <th>Performance (R / W)</th>
+                <th class="num">Thermal</th>
+                <th>Lifespan</th>
+                <th>Health</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-if="storageHealthDrives.length">
+                <tr v-for="d in storageHealthDrives" :key="d.id || d.model">
+                  <td>
+                    <div class="cell-main">{{ d.model || 'Internal Drive' }}</div>
+                    <div class="cell-sub inline wrap" style="gap: 6px; margin-top: 2px">
+                      <span class="badge badge-neutral" style="font-size: 10.5px; padding: 1px 6px">{{ d.kind || d.interface || 'Disk' }}</span>
+                      <span v-if="d.mounts && d.mounts.length" class="mono">{{ d.mounts.join(', ') }}</span>
+                      <span v-if="d.total_bytes" class="faint mono">{{ fmtBytes(d.total_bytes, 0) }}</span>
+                    </div>
+                  </td>
+
+                  <td>
+                    <div v-if="d.usage_pct != null" class="meter-cell" style="min-width: 145px">
+                      <div class="meter-top">
+                        <span class="mono" style="font-weight: 700">{{ fmtPct(d.usage_pct, 1) }}</span>
+                        <span class="faint mono" style="font-size: 11px">
+                          {{ fmtBytes(d.used_bytes, 1) }} / {{ fmtBytes(d.volume_total_bytes || d.total_bytes, 0) }}
+                        </span>
+                      </div>
+                      <div class="meter-bar" :class="storageUsageTone(d.usage_pct)">
+                        <i :style="{ width: Math.min(100, Math.max(0, d.usage_pct)) + '%' }"></i>
+                      </div>
+                    </div>
+                    <span v-else class="faint mono" style="font-size: 12px">{{ d.total_bytes ? fmtBytes(d.total_bytes, 0) : '—' }}</span>
+                  </td>
+
+                  <td>
+                    <div v-if="d.read_bps != null || d.write_bps != null" class="mono" style="font-size: 12px">
+                      <div>R {{ fmtBps(d.read_bps, 1) }} · W {{ fmtBps(d.write_bps, 1) }}</div>
+                      <div v-if="d.busy_pct != null" class="cell-sub">Active {{ fmtPct(d.busy_pct, 0) }}</div>
+                    </div>
+                    <span v-else class="faint">—</span>
+                  </td>
+
+                  <td class="num">
+                    <span
+                      class="mono"
+                      style="font-weight: 700"
+                      :style="{ color: storageTempColor(d.temp_c) }"
+                    >
+                      {{ fmtTemp(d.temp_c) }}
+                    </span>
+                  </td>
+
+                  <td>
+                    <div v-if="d.lifespan_pct != null" class="meter-cell" style="min-width: 130px">
+                      <div class="meter-top">
+                        <span class="mono" style="font-weight: 700">{{ fmtPct(d.lifespan_pct, 0) }}</span>
+                        <span v-if="d.power_on_hours != null" class="faint mono" style="font-size: 11px">
+                          {{ fmtNumber(d.power_on_hours) }}h
+                        </span>
+                      </div>
+                      <div class="meter-bar" :class="storageLifespanTone(d.lifespan_pct)">
+                        <i :style="{ width: Math.min(100, Math.max(0, d.lifespan_pct)) + '%' }"></i>
+                      </div>
+                      <div v-if="d.io_errors && d.io_errors > 0" class="cell-sub" style="color: var(--crit)">
+                        {{ fmtNumber(d.io_errors) }} I/O errors
+                      </div>
+                    </div>
+                    <div v-else class="faint mono" style="font-size: 12px">
+                      <span>—</span>
+                      <span v-if="d.power_on_hours != null"> · {{ fmtNumber(d.power_on_hours) }}h</span>
+                    </div>
+                  </td>
+
+                  <td>
+                    <span class="badge" :class="driveHealthBadge(d.health_status)">
+                      {{ d.health_status || 'Unknown' }}
+                    </span>
+                  </td>
+                </tr>
+              </template>
+
+              <template v-else-if="fallbackInternalDrives.length">
+                <tr v-for="(d, idx) in fallbackInternalDrives" :key="`${d.model || idx}-${idx}`">
+                  <td>
+                    <div class="cell-main">{{ d.model || 'Internal Drive' }}</div>
+                    <div class="cell-sub inline" style="gap: 6px; margin-top: 2px">
+                      <span class="badge badge-neutral" style="font-size: 10.5px; padding: 1px 6px">{{ d.kind || d.interface || 'Disk' }}</span>
+                      <span v-if="d.size_bytes" class="faint mono">{{ fmtBytes(d.size_bytes, 0) }}</span>
+                    </div>
+                  </td>
+                  <td colspan="5" class="faint" style="font-size: 12px">
+                    Awaiting live per-drive usage, thermal, lifespan &amp; I/O telemetry (update agent to v0.4.4+).
+                  </td>
+                </tr>
+              </template>
+
+              <tr v-else>
+                <td colspan="6">
+                  <div class="empty" style="padding: 24px">No internal motherboard storage drives reported yet.</div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Row 5: Storage I/O Throughput & Network Summary -->
+      <div class="grid cols-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Storage I/O Throughput</h3>
+              <p class="card-sub">Internal drive read &amp; write throughput</p>
+            </div>
+            <div class="chart-type-pills">
+              <button
+                v-for="ct in CHART_TYPES"
+                :key="ct.key"
+                class="chart-type-pill"
+                :class="{ active: chartTypes.storage === ct.key }"
+                @click="setChartType('storage', ct.key)"
+              >{{ ct.label }}</button>
             </div>
           </div>
-          <div class="between mt-sm faint" style="font-size: 11.5px">
-            <span>Runtime: {{ fmtDuration(energyRow?.runtime_seconds) }} · Rate: {{ powerReport?.electricity_rate ?? 0 }} {{ powerReport?.currency || 'USD' }}/kWh</span>
-            <RouterLink :to="`/endpoints/${agent.id}`" style="color: var(--primary-ink); font-weight: 600">
-              Full endpoint profile →
-            </RouterLink>
+          <div class="card-body">
+            <div class="stat-trio">
+              <div class="stat-trio-item"><div class="k">Read Now</div><div class="v">{{ fmtBps(latest?.disk_read_bps, 1) }}</div></div>
+              <div class="stat-trio-item"><div class="k">Write Now</div><div class="v">{{ fmtBps(latest?.disk_write_bps, 1) }}</div></div>
+              <div class="stat-trio-item"><div class="k">Read Peak</div><div class="v">{{ fmtBps(diskReadStat.peak, 1) }}</div></div>
+              <div class="stat-trio-item"><div class="k">Write Peak</div><div class="v">{{ fmtBps(diskWriteStat.peak, 1) }}</div></div>
+            </div>
+            <EndpointChart :option="storageIoOption" height="200px" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">Network &amp; Energy Record</h3>
+              <p class="card-sub">Live interface throughput and billing window summary</p>
+            </div>
+          </div>
+          <div class="card-body" style="display: flex; flex-direction: column; justify-content: space-between; gap: 16px">
+            <div class="stat-trio" style="grid-template-columns: repeat(2, 1fr)">
+              <div class="stat-trio-item">
+                <div class="k">Network Download</div>
+                <div class="v">↓ {{ fmtBps(latest?.net_rx_bps ?? agent.net_rx_bps) }}</div>
+              </div>
+              <div class="stat-trio-item">
+                <div class="k">Network Upload</div>
+                <div class="v">↑ {{ fmtBps(latest?.net_tx_bps ?? agent.net_tx_bps) }}</div>
+              </div>
+              <div class="stat-trio-item">
+                <div class="k">Active Runtime</div>
+                <div class="v">{{ fmtDuration(energyRow?.runtime_seconds) }}</div>
+              </div>
+              <div class="stat-trio-item">
+                <div class="k">Tariff Rate</div>
+                <div class="v">{{ powerReport?.electricity_rate ?? 0 }} {{ powerReport?.currency || 'USD' }}/kWh</div>
+              </div>
+            </div>
+            <div class="between" style="padding-top: 10px; border-top: 1px solid var(--border); font-size: 12.5px">
+              <span class="faint">
+                Total internal storage:
+                <strong style="color: var(--text)">
+                  {{ totalInternalBytes ? `${fmtBytes(totalInternalUsedBytes, 1)} / ${fmtBytes(totalInternalBytes, 1)}` : '—' }}
+                </strong>
+              </span>
+              <RouterLink :to="`/endpoints/${agent.id}`" style="color: var(--primary-ink); font-weight: 600">
+                Full endpoint profile →
+              </RouterLink>
+            </div>
           </div>
         </div>
       </div>

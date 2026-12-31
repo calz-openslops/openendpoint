@@ -1429,7 +1429,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openendpoint-agent"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "openendpoint-common"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "chrono",
  "serde",
@@ -1460,14 +1460,14 @@ dependencies = [
 
 [[package]]
 name = "openendpoint-installer"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "openendpoint-server"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1479,6 +1479,7 @@ dependencies = [
  "jsonwebtoken",
  "mime_guess",
  "openendpoint-common",
+ "qrcode",
  "rand 0.8.8",
  "redis",
  "reqwest",
@@ -1631,6 +1632,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quinn"

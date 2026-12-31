@@ -19,6 +19,8 @@ const VALID_ACTIONS: &[&str] = &[
     "restart_service",
     "reboot",
     "lock",
+    "isolate",
+    "unisolate",
 ];
 
 // ---------------------------------------------------------------------------
@@ -161,8 +163,8 @@ pub async fn upload_package(
                     .bytes()
                     .await
                     .map_err(|e| AppError::bad(e.to_string()))?;
-                if data.len() > 120 * 1024 * 1024 {
-                    return Err(AppError::bad("installer exceeds 120 MB limit"));
+                if data.len() > 250 * 1024 * 1024 {
+                    return Err(AppError::bad("installer exceeds 250 MB limit"));
                 }
                 bytes = Some(data.to_vec());
             }
@@ -223,22 +225,32 @@ pub async fn upload_package(
 
     let sha256 = hex::encode(Sha256::digest(&data));
     let silent = silent_args.trim().to_string();
-    let default_cmd = if safe_orig.to_ascii_lowercase().ends_with(".msi") {
+    let lower = safe_orig.to_ascii_lowercase();
+    let default_cmd = if lower.ends_with(".msi") {
         format!(
             "msiexec /i \"{safe_orig}\" {}",
-            if silent.is_empty() {
+            if silent.is_empty() || silent.eq_ignore_ascii_case("auto") {
                 "/qn /norestart"
             } else {
                 &silent
             }
         )
-    } else if safe_orig.to_ascii_lowercase().ends_with(".ps1") {
+    } else if lower.ends_with(".exe") {
+        let display_flags = if silent.is_empty() || silent.eq_ignore_ascii_case("auto") {
+            "(auto-detect silent flags)"
+        } else {
+            &silent
+        };
+        format!("\"{safe_orig}\" {display_flags}").trim().to_string()
+    } else if lower.ends_with(".ps1") {
         format!("powershell -ExecutionPolicy Bypass -File \"{safe_orig}\" {silent}")
             .trim()
             .to_string()
-    } else if safe_orig.to_ascii_lowercase().ends_with(".deb") {
+    } else if lower.ends_with(".deb") {
         format!("dpkg -i \"{safe_orig}\"")
-    } else if safe_orig.to_ascii_lowercase().ends_with(".sh") {
+    } else if lower.ends_with(".rpm") {
+        format!("rpm -Uvh \"{safe_orig}\"")
+    } else if lower.ends_with(".sh") {
         format!("bash \"{safe_orig}\" {silent}").trim().to_string()
     } else {
         format!("\"{safe_orig}\" {silent}").trim().to_string()
@@ -534,6 +546,108 @@ pub async fn create_action(
         "command": command,
     }));
     Ok((axum::http::StatusCode::CREATED, Json(json!({ "id": id }))))
+}
+
+#[derive(Deserialize)]
+pub struct IsolateInput {
+    pub agent_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Queue a failsafe network isolation command: blocks all Internet/LAN traffic on the endpoint
+/// while preserving the OpenEndpoint HTTPS/HTTP management channel so admins can inspect & restore.
+pub async fn isolate_agent(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<IsolateInput>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let agent: Option<(String,)> = sqlx::query_as("SELECT name FROM agents WHERE id = $1")
+        .bind(&body.agent_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((agent_name,)) = agent else {
+        return Err(AppError::NotFound("endpoint not found".into()));
+    };
+
+    let reason = if body.reason.trim().is_empty() {
+        "Suspected compromise — Internet blocked via Tool 4 failsafe".to_string()
+    } else {
+        body.reason.trim().chars().take(300).collect()
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = openendpoint_common::now_ms();
+    sqlx::query(
+        "INSERT INTO remote_actions (id, agent_id, kind, status, detail, command, output, created_by, created_at, updated_at)
+         VALUES ($1, $2, 'isolate', 'queued', $3, '', '', $4, $5, $5)",
+    )
+    .bind(&id)
+    .bind(&body.agent_id)
+    .bind(&reason)
+    .bind(&claims.username)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    audit(
+        &state,
+        &claims.username,
+        "remote.isolate",
+        &format!("{agent_name}: {reason}"),
+    )
+    .await;
+    state.broadcast(json!({
+        "type": "remote_action",
+        "id": id,
+        "agent_id": body.agent_id,
+        "kind": "isolate",
+    }));
+    Ok((axum::http::StatusCode::CREATED, Json(json!({ "id": id, "ok": true }))))
+}
+
+/// Queue a network restoration command to re-enable normal Internet/LAN traffic on an isolated endpoint.
+pub async fn unisolate_agent(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<IsolateInput>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let agent: Option<(String,)> = sqlx::query_as("SELECT name FROM agents WHERE id = $1")
+        .bind(&body.agent_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((agent_name,)) = agent else {
+        return Err(AppError::NotFound("endpoint not found".into()));
+    };
+
+    let detail = if body.reason.trim().is_empty() {
+        "Restore Internet access after incident check".to_string()
+    } else {
+        body.reason.trim().chars().take(300).collect()
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = openendpoint_common::now_ms();
+    sqlx::query(
+        "INSERT INTO remote_actions (id, agent_id, kind, status, detail, command, output, created_by, created_at, updated_at)
+         VALUES ($1, $2, 'unisolate', 'queued', $3, '', '', $4, $5, $5)",
+    )
+    .bind(&id)
+    .bind(&body.agent_id)
+    .bind(&detail)
+    .bind(&claims.username)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    audit(&state, &claims.username, "remote.unisolate", &agent_name).await;
+    state.broadcast(json!({
+        "type": "remote_action",
+        "id": id,
+        "agent_id": body.agent_id,
+        "kind": "unisolate",
+    }));
+    Ok((axum::http::StatusCode::CREATED, Json(json!({ "id": id, "ok": true }))))
 }
 
 // ---------------------------------------------------------------------------

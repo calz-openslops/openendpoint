@@ -31,11 +31,35 @@ const props = withDefaults(defineProps<{ option: any; height?: string }>(), { he
 const el = ref<HTMLDivElement | null>(null)
 let chart: echarts.ECharts | null = null
 let observer: ResizeObserver | null = null
+let lastTheme = ''
+let lastShape = ''
+
+function optionShape(opt: any): string {
+  if (!opt || typeof opt !== 'object') return ''
+  const series = Array.isArray(opt.series) ? opt.series : opt.series ? [opt.series] : []
+  const types = series.map((s: any) => `${s?.type || ''}:${s?.step ? 'step' : ''}:${s?.areaStyle ? 'area' : ''}`).join('|')
+  const xType = opt.xAxis?.type || ''
+  return `${types}::${xType}`
+}
 
 function render() {
   if (!el.value) return
   if (!chart) chart = echarts.init(el.value, undefined, { renderer: 'canvas' })
-  chart.setOption(props.option || {}, true)
+  const opt = props.option || {}
+  const shape = optionShape(opt)
+  const needsReplace = lastTheme !== theme.mode || lastShape !== shape
+  lastTheme = theme.mode
+  lastShape = shape
+  chart.setOption(
+    {
+      animation: needsReplace,
+      animationDuration: 220,
+      animationDurationUpdate: 120,
+      ...opt,
+    },
+    needsReplace,
+    true,
+  )
 }
 
 onMounted(() => {

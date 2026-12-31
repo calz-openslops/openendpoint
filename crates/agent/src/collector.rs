@@ -3,9 +3,12 @@ use crate::gpu::{GpuSample, GpuSampler};
 use crate::power::CpuPowerSampler;
 #[cfg(target_os = "linux")]
 use crate::power::read_millideg;
-use openendpoint_common::{DeviceLocation, HardwareInventory, MetricsSample};
+use openendpoint_common::{
+    DeviceLocation, HardwareInventory, MetricsSample, StorageDriveTelemetry,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use sysinfo::{Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
@@ -46,6 +49,24 @@ pub struct Collector {
     /// Native Microsoft-signed PawnIO CPU thermal & RAPL power reader (Windows).
     #[cfg(windows)]
     pawnio: crate::pawnio::PawnIoCpuSensor,
+    /// Cached internal motherboard storage drive telemetry (usage, thermal, lifespan, throughput).
+    storage_cache: Option<(Instant, Vec<StorageDriveTelemetry>)>,
+    /// Per-device Linux diskstats counters for read/write/busy throughput deltas.
+    #[cfg(target_os = "linux")]
+    prev_drive_io: HashMap<String, (u64, u64, u64, Instant)>,
+    /// Cached Linux SMART lifespan/power-on hours (refreshed every 10 min).
+    #[cfg(target_os = "linux")]
+    linux_smart_cache: HashMap<String, (Instant, LinuxSmartInfo)>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+struct LinuxSmartInfo {
+    temp_c: Option<f64>,
+    lifespan_pct: Option<f64>,
+    health_status: String,
+    power_on_hours: Option<u64>,
+    io_errors: Option<u64>,
 }
 
 impl Collector {
@@ -76,6 +97,11 @@ impl Collector {
             wmi_temp: None,
             #[cfg(windows)]
             pawnio: crate::pawnio::PawnIoCpuSensor::new(),
+            storage_cache: None,
+            #[cfg(target_os = "linux")]
+            prev_drive_io: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            linux_smart_cache: HashMap::new(),
         }
     }
 
@@ -133,28 +159,49 @@ impl Collector {
         };
         self.prev_net = Some((net_rx_total, net_tx_total, Instant::now()));
 
-        // --- disk space + throughput ---
+        // --- internal motherboard storage drives (usage, thermal, lifespan, I/O; excludes USB/external) ---
+        let storage_drives = self.sample_storage_health();
+        let (mut disk_read_bps, mut disk_write_bps) = (0.0_f64, 0.0_f64);
         let mut disk_used = 0u64;
         let mut disk_total = 0u64;
-        for disk in self.disks.iter() {
-            if disk.total_space() > disk_total {
-                disk_total = disk.total_space();
-                disk_used = disk.total_space().saturating_sub(disk.available_space());
+        if !storage_drives.is_empty() {
+            for d in &storage_drives {
+                let cap = if d.volume_total_bytes > 0 {
+                    d.volume_total_bytes
+                } else {
+                    d.total_bytes
+                };
+                disk_total = disk_total.saturating_add(cap);
+                disk_used = disk_used.saturating_add(d.used_bytes);
+                disk_read_bps += d.read_bps.unwrap_or(0.0);
+                disk_write_bps += d.write_bps.unwrap_or(0.0);
             }
         }
-        let disk_totals = disk_io_totals();
-        let (disk_read_bps, disk_write_bps) = match (disk_totals, self.prev_disk) {
-            (Some((read, write)), Some((pread, pwrite, at))) => {
-                let secs = at.elapsed().as_secs_f64().max(0.001);
-                (
-                    read.saturating_sub(pread) as f64 / secs,
-                    write.saturating_sub(pwrite) as f64 / secs,
-                )
+        if disk_total == 0 {
+            for disk in self.disks.iter() {
+                if disk.total_space() > disk_total {
+                    disk_total = disk.total_space();
+                    disk_used = disk.total_space().saturating_sub(disk.available_space());
+                }
             }
-            _ => (0.0, 0.0),
-        };
-        if let Some((read, write)) = disk_totals {
-            self.prev_disk = Some((read, write, Instant::now()));
+        }
+        if disk_read_bps == 0.0 && disk_write_bps == 0.0 {
+            let disk_totals = disk_io_totals();
+            let (r, w) = match (disk_totals, self.prev_disk) {
+                (Some((read, write)), Some((pread, pwrite, at))) => {
+                    let secs = at.elapsed().as_secs_f64().max(0.001);
+                    (
+                        read.saturating_sub(pread) as f64 / secs,
+                        write.saturating_sub(pwrite) as f64 / secs,
+                    )
+                }
+                _ => (0.0, 0.0),
+            };
+            if let Some((read, write)) = disk_totals {
+                self.prev_disk = Some((read, write, Instant::now()));
+            }
+            disk_read_bps = r;
+            disk_write_bps = w;
         }
 
         // --- temperatures & native Windows PawnIO CPU sensor ---
@@ -215,12 +262,15 @@ impl Collector {
         let bat = self.sample_battery();
 
         let (fps_avg, fps_max, fps_low1) = read_fps(cfg.fps_file.as_deref());
-        let extra = gpu.as_ref().map(|g| {
-            json!({
-                "gpu_name": g.name,
-                "power_source": source,
-            })
-        });
+        let mut extra_map = serde_json::Map::new();
+        extra_map.insert("power_source".into(), json!(source));
+        if let Some(g) = gpu.as_ref() {
+            extra_map.insert("gpu_name".into(), json!(g.name));
+        }
+        if !storage_drives.is_empty() {
+            extra_map.insert("storage_drives".into(), json!(storage_drives));
+        }
+        let extra = Some(Value::Object(extra_map));
 
         MetricsSample {
             ts: now,
@@ -338,6 +388,322 @@ impl Collector {
         let sample = read_battery();
         self.battery_cache = Some((Instant::now(), sample.clone()));
         sample
+    }
+
+    fn sample_storage_health(&mut self) -> Vec<StorageDriveTelemetry> {
+        #[cfg(windows)]
+        const TTL: Duration = Duration::from_secs(30);
+        #[cfg(not(windows))]
+        const TTL: Duration = Duration::from_secs(15);
+
+        if let Some((at, ref cached)) = self.storage_cache {
+            if at.elapsed() < TTL {
+                return cached.clone();
+            }
+        }
+        let drives = self.collect_internal_storage_health();
+        self.storage_cache = Some((Instant::now(), drives.clone()));
+        drives
+    }
+
+    #[cfg(windows)]
+    fn collect_internal_storage_health(&mut self) -> Vec<StorageDriveTelemetry> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Collect ALL motherboard-attached drives (NVMe, SATA, SAS, RAID, ATA); strictly exclude USB/SD/Virtual.
+        // Note: MSFT_PhysicalDisk BusType enum values: 7=USB, 12=SD, 13=MMC, 14=Virtual, 15=FileBackedVirtual, 16=Spaces, 17=NVMe.
+        let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$excluded = @('USB','SD','MMC','FileBackedVirtual','Virtual','Unknown','Spaces','0','7','12','13','14','15','16')
+$perf = @(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfDisk_PhysicalDisk 2>$null)
+$disks = @(Get-PhysicalDisk 2>$null | Where-Object {
+  $bt = "$($_.BusType)"
+  $bt -and ($excluded -notcontains $bt) -and ($bt -notmatch 'USB|Virtual|SD|MMC')
+})
+$out = @()
+foreach ($d in $disks) {
+  $id = "$($d.DeviceId)"
+  $bt = "$($d.BusType)"
+  if ($bt -eq '17') { $bt = 'NVMe' }
+  elseif ($bt -eq '11') { $bt = 'SATA' }
+  elseif ($bt -eq '8') { $bt = 'RAID' }
+  elseif ($bt -eq '10') { $bt = 'SAS' }
+  $mt = "$($d.MediaType)"
+  $kind = if ($bt -eq 'NVMe') { 'M.2 NVMe' } elseif ($mt -eq 'SSD' -or $mt -eq '4') { 'SSD' } elseif ($mt -eq 'HDD' -or $mt -eq '3') { 'HDD' } else { 'Drive' }
+
+  $rel = $null
+  try { $rel = Get-StorageReliabilityCounter -PhysicalDisk $d 2>$null } catch {}
+  $temp = $null
+  if ($rel -and $null -ne $rel.Temperature -and $rel.Temperature -gt 0 -and $rel.Temperature -lt 120) {
+    $temp = [double]$rel.Temperature
+  }
+  $lifespan = $null
+  if ($rel -and $null -ne $rel.Wear -and $rel.Wear -ge 0 -and $rel.Wear -le 100) {
+    $lifespan = [double](100 - $rel.Wear)
+  }
+  $poh = if ($rel -and $null -ne $rel.PowerOnHours -and $rel.PowerOnHours -gt 0) { [int64]$rel.PowerOnHours } else { $null }
+  $errs = $null
+  if ($rel -and ($null -ne $rel.ReadErrorsTotal -or $null -ne $rel.WriteErrorsTotal)) {
+    $errs = [int64]([int64]$rel.ReadErrorsTotal + [int64]$rel.WriteErrorsTotal)
+  }
+
+  $mounts = @()
+  [int64]$volTotal = 0
+  [int64]$volUsed = 0
+  try {
+    $diskNum = [int]$id
+    $vols = @(Get-Disk -Number $diskNum 2>$null | Get-Partition 2>$null | Get-Volume 2>$null)
+    foreach ($v in $vols) {
+      if ($v.Size -and $v.Size -gt 0 -and $null -ne $v.SizeRemaining) {
+        $u = [int64]$v.Size - [int64]$v.SizeRemaining
+        if ($u -lt 0) { $u = 0 }
+        $volTotal += [int64]$v.Size
+        $volUsed += $u
+      }
+      if ($v.DriveLetter) {
+        $dl = "$($v.DriveLetter):"
+        if ($mounts -notcontains $dl) { $mounts += $dl }
+      }
+    }
+  } catch {}
+  $usagePct = if ($volTotal -gt 0) { [math]::Round(($volUsed * 100.0) / $volTotal, 1) } else { $null }
+
+  $pMatch = $perf | Where-Object { $_.Name -match "^$id(\s|$)" } | Select-Object -First 1
+  $rBps = if ($pMatch -and $null -ne $pMatch.DiskReadBytesPersec) { [double]$pMatch.DiskReadBytesPersec } else { $null }
+  $wBps = if ($pMatch -and $null -ne $pMatch.DiskWriteBytesPersec) { [double]$pMatch.DiskWriteBytesPersec } else { $null }
+  $busy = if ($pMatch -and $null -ne $pMatch.PercentDiskTime) { [math]::Min(100.0, [math]::Max(0.0, [double]$pMatch.PercentDiskTime)) } else { $null }
+
+  $out += @{
+    id = $id
+    model = "$($d.FriendlyName)".Trim()
+    kind = $kind
+    interface = $bt
+    mounts = $mounts
+    total_bytes = [int64]$d.Size
+    used_bytes = $volUsed
+    volume_total_bytes = $volTotal
+    usage_pct = $usagePct
+    temp_c = $temp
+    lifespan_pct = $lifespan
+    health_status = "$($d.HealthStatus)"
+    power_on_hours = $poh
+    io_errors = $errs
+    read_bps = $rBps
+    write_bps = $wBps
+    busy_pct = $busy
+  }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+"#;
+        let Ok(out) = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|v| serde_json::from_value::<StorageDriveTelemetry>(v).ok())
+                .collect(),
+            Ok(obj @ Value::Object(_)) => {
+                serde_json::from_value::<StorageDriveTelemetry>(obj)
+                    .map(|d| vec![d])
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_internal_storage_health(&mut self) -> Vec<StorageDriveTelemetry> {
+        let mut drives = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/sys/block") else {
+            return drives;
+        };
+        let diskstats = read_linux_diskstats_map();
+        let now = Instant::now();
+
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("loop")
+                || name.starts_with("ram")
+                || name.starts_with("zram")
+                || name.starts_with("dm-")
+                || name.starts_with("sr")
+                || name.starts_with("md")
+            {
+                continue;
+            }
+            let dir = entry.path();
+            // Exclude removable or USB-attached external drives
+            let removable = std::fs::read_to_string(dir.join("removable"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if removable == "1" {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&dir) {
+                let s = canon.to_string_lossy().to_ascii_lowercase();
+                if s.contains("/usb") {
+                    continue;
+                }
+            }
+            let sectors: u64 = std::fs::read_to_string(dir.join("size"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            if sectors == 0 {
+                continue;
+            }
+            let total_bytes = sectors.saturating_mul(512);
+            let rotational = std::fs::read_to_string(dir.join("queue/rotational"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let kind = if name.starts_with("nvme") {
+                "M.2 NVMe"
+            } else if rotational == "0" {
+                "SSD"
+            } else {
+                "HDD"
+            };
+            let interface = if name.starts_with("nvme") {
+                "NVMe"
+            } else {
+                "SATA"
+            };
+            let model = std::fs::read_to_string(dir.join("device/model"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+
+            // Per-drive usage across mounted filesystems matching /dev/<name>*
+            let dev_prefix = format!("/dev/{name}");
+            let mut mounts = Vec::new();
+            let mut vol_total = 0u64;
+            let mut vol_used = 0u64;
+            for d in self.disks.iter() {
+                let dev_name = d.name().to_string_lossy();
+                let matches = dev_name == dev_prefix
+                    || dev_name.starts_with(&format!("{dev_prefix}p"))
+                    || (dev_name.starts_with(&dev_prefix)
+                        && dev_name
+                            .as_bytes()
+                            .get(dev_prefix.len())
+                            .map(|b| b.is_ascii_digit())
+                            .unwrap_or(false));
+                if matches {
+                    vol_total = vol_total.saturating_add(d.total_space());
+                    vol_used = vol_used
+                        .saturating_add(d.total_space().saturating_sub(d.available_space()));
+                    let mp = d.mount_point().to_string_lossy().to_string();
+                    if !mp.is_empty() && !mounts.contains(&mp) {
+                        mounts.push(mp);
+                    }
+                }
+            }
+            let usage_pct = if vol_total > 0 {
+                Some(round1((vol_used as f64 / vol_total as f64) * 100.0))
+            } else {
+                None
+            };
+
+            // Per-drive throughput & busy %
+            let (read_bps, write_bps, busy_pct) = if let Some(&(r_sec, w_sec, io_ms)) =
+                diskstats.get(&name)
+            {
+                let res = if let Some((pr, pw, pio, at)) = self.prev_drive_io.get(&name) {
+                    let secs = at.elapsed().as_secs_f64().max(0.001);
+                    let r = r_sec.saturating_sub(*pr).saturating_mul(512) as f64 / secs;
+                    let w = w_sec.saturating_sub(*pw).saturating_mul(512) as f64 / secs;
+                    let busy = ((io_ms.saturating_sub(*pio) as f64 / (secs * 1000.0)) * 100.0)
+                        .clamp(0.0, 100.0);
+                    (Some(round1(r)), Some(round1(w)), Some(round1(busy)))
+                } else {
+                    (Some(0.0), Some(0.0), Some(0.0))
+                };
+                self.prev_drive_io.insert(name.clone(), (r_sec, w_sec, io_ms, now));
+                res
+            } else {
+                (None, None, None)
+            };
+
+            // Native kernel hwmon temp (NVMe & SATA drivetemp)
+            let hwmon_temp = read_linux_drive_hwmon_temp(&dir);
+
+            // Optional SMART lifespan/hours (cached 10 minutes)
+            let smart = self.linux_drive_smart(&name);
+            let temp_c = hwmon_temp.or(smart.temp_c).map(round1);
+            let health_status = if !smart.health_status.is_empty() {
+                smart.health_status
+            } else if let Some(lp) = smart.lifespan_pct {
+                if lp <= 10.0 {
+                    "Unhealthy".into()
+                } else if lp <= 25.0 {
+                    "Warning".into()
+                } else {
+                    "Healthy".into()
+                }
+            } else {
+                "Healthy".into()
+            };
+
+            drives.push(StorageDriveTelemetry {
+                id: name.clone(),
+                model: if model.is_empty() { name } else { model },
+                kind: kind.into(),
+                interface: interface.into(),
+                mounts,
+                total_bytes,
+                used_bytes: vol_used,
+                volume_total_bytes: vol_total,
+                usage_pct,
+                temp_c,
+                lifespan_pct: smart.lifespan_pct.map(round1),
+                health_status,
+                power_on_hours: smart.power_on_hours,
+                io_errors: smart.io_errors,
+                read_bps,
+                write_bps,
+                busy_pct,
+            });
+        }
+        drives.sort_by(|a, b| a.id.cmp(&b.id));
+        drives
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_drive_smart(&mut self, dev_name: &str) -> LinuxSmartInfo {
+        const TTL: Duration = Duration::from_secs(600);
+        if let Some((at, info)) = self.linux_smart_cache.get(dev_name) {
+            if at.elapsed() < TTL {
+                return info.clone();
+            }
+        }
+        let info = probe_linux_smart(dev_name);
+        self.linux_smart_cache
+            .insert(dev_name.to_string(), (Instant::now(), info.clone()));
+        info
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn collect_internal_storage_health(&mut self) -> Vec<StorageDriveTelemetry> {
+        Vec::new()
     }
 }
 
@@ -729,7 +1095,7 @@ try {
   Add-Type -AssemblyName System.Device -ErrorAction Stop
   $w = New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::Default)
   $w.Start($false)
-  for ($i = 0; $i -lt 24; $i++) {
+  for ($i = 0; $i -lt 32; $i++) {
     if (-not $w.Position.Location.IsUnknown) { break }
     if ($w.Permission -eq [System.Device.Location.GeoPositionPermission]::Denied) { break }
     Start-Sleep -Milliseconds 250
@@ -849,6 +1215,83 @@ fn collect_os_location() -> Option<DeviceLocation> {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn collect_os_location() -> Option<DeviceLocation> {
+    None
+}
+
+/// Free WAN public-IP geolocation fallback run on the endpoint itself ONLY when OS GPS/Wi-Fi
+/// location is unavailable. Queries the device's real Internet egress IP (never its LAN IP).
+pub async fn collect_wan_ip_location() -> Option<DeviceLocation> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent(format!("openendpoint-agent/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+
+    if let Ok(res) = client.get("https://ipwho.is/").send().await {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                if v.get("success").and_then(|s| s.as_bool()) == Some(true) {
+                    if let (Some(lat), Some(lng)) = (
+                        v.get("latitude").and_then(|x| x.as_f64()),
+                        v.get("longitude").and_then(|x| x.as_f64()),
+                    ) {
+                        if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lng) {
+                            let parts: Vec<&str> = [
+                                v.get("city").and_then(|x| x.as_str()).unwrap_or(""),
+                                v.get("region").and_then(|x| x.as_str()).unwrap_or(""),
+                                v.get("country").and_then(|x| x.as_str()).unwrap_or(""),
+                            ]
+                            .into_iter()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                            return Some(DeviceLocation {
+                                lat,
+                                lng,
+                                accuracy_m: Some(5000.0),
+                                source: "ip".into(),
+                                label: (!parts.is_empty()).then(|| parts.join(", ")),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(res) = client.get("https://freeipapi.com/api/json").send().await {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                if let (Some(lat), Some(lng)) = (
+                    v.get("latitude").and_then(|x| x.as_f64()),
+                    v.get("longitude").and_then(|x| x.as_f64()),
+                ) {
+                    if (lat != 0.0 || lng != 0.0)
+                        && (-90.0..=90.0).contains(&lat)
+                        && (-180.0..=180.0).contains(&lng)
+                    {
+                        let parts: Vec<&str> = [
+                            v.get("cityName").and_then(|x| x.as_str()).unwrap_or(""),
+                            v.get("regionName").and_then(|x| x.as_str()).unwrap_or(""),
+                            v.get("countryName").and_then(|x| x.as_str()).unwrap_or(""),
+                        ]
+                        .into_iter()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "-")
+                        .collect();
+                        return Some(DeviceLocation {
+                            lat,
+                            lng,
+                            accuracy_m: Some(5000.0),
+                            source: "ip".into(),
+                            label: (!parts.is_empty()).then(|| parts.join(", ")),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -1332,6 +1775,104 @@ foreach ($p in $probes) {
     } else {
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_diskstats_map() -> HashMap<String, (u64, u64, u64)> {
+    let mut map = HashMap::new();
+    let Ok(content) = std::fs::read_to_string("/proc/diskstats") else {
+        return map;
+    };
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 13 {
+            continue;
+        }
+        if let (Ok(r), Ok(w), Ok(io_ms)) = (
+            parts[5].parse::<u64>(),
+            parts[9].parse::<u64>(),
+            parts[12].parse::<u64>(),
+        ) {
+            map.insert(parts[2].to_string(), (r, w, io_ms));
+        }
+    }
+    map
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_drive_hwmon_temp(block_dir: &std::path::Path) -> Option<f64> {
+    for sub in ["device/hwmon", "device/device/hwmon"] {
+        let Ok(hwmons) = std::fs::read_dir(block_dir.join(sub)) else {
+            continue;
+        };
+        for entry in hwmons.flatten() {
+            if let Some(t) = read_millideg(&entry.path().join("temp1_input")) {
+                if t > 5.0 && t < 115.0 {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_smart(dev_name: &str) -> LinuxSmartInfo {
+    let dev_path = format!("/dev/{dev_name}");
+    if let Ok(out) = std::process::Command::new("smartctl")
+        .args(["-A", "-H", "-j", &dev_path])
+        .output()
+    {
+        if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+            let passed = v
+                .pointer("/smart_status/passed")
+                .and_then(|x| x.as_bool());
+            let temp_c = v
+                .pointer("/temperature/current")
+                .and_then(|x| x.as_f64())
+                .filter(|t| *t > 5.0 && *t < 115.0);
+            let poh = v.pointer("/power_on_time/hours").and_then(|x| x.as_u64());
+            let pct_used = v
+                .pointer("/nvme_smart_health_information_log/percentage_used")
+                .and_then(|x| x.as_f64());
+            let media_errs = v
+                .pointer("/nvme_smart_health_information_log/media_errors")
+                .and_then(|x| x.as_u64());
+            let mut lifespan_pct = pct_used.map(|u| (100.0 - u).clamp(0.0, 100.0));
+            if lifespan_pct.is_none() {
+                if let Some(attrs) = v
+                    .pointer("/ata_smart_attributes/table")
+                    .and_then(|x| x.as_array())
+                {
+                    for attr in attrs {
+                        let id = attr.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                        // Common SSD life-remaining SMART IDs: 231 (SSD Life Left), 233 (Media Wearout), 202 (Percent Lifetime)
+                        if matches!(id, 231 | 233 | 202 | 177) {
+                            if let Some(val) = attr.get("value").and_then(|x| x.as_f64()) {
+                                if (0.0..=100.0).contains(&val) {
+                                    lifespan_pct = Some(val);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let health_status = match passed {
+                Some(true) => "Healthy".into(),
+                Some(false) => "Unhealthy".into(),
+                None => String::new(),
+            };
+            return LinuxSmartInfo {
+                temp_c,
+                lifespan_pct,
+                health_status,
+                power_on_hours: poh,
+                io_errors: media_errs,
+            };
+        }
+    }
+    LinuxSmartInfo::default()
 }
 
 #[cfg(target_os = "linux")]

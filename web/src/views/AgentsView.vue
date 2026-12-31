@@ -42,14 +42,14 @@ const filtered = computed(() =>
 const online = computed(() => agents.value.filter((a) => a.online).length)
 const pending = computed(() => agents.value.filter((a) => a.pending_update).length)
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const res = await api<{ agents: Agent[]; public_url?: string }>('/agents')
     agents.value = res.agents
     if (res.public_url !== undefined) publicUrl.value = res.public_url || ''
   } catch (e: any) {
-    toast(e?.message || 'Failed to load agents', 'error')
+    if (!quiet) toast(e?.message || 'Failed to load agents', 'error')
   } finally {
     loading.value = false
   }
@@ -126,11 +126,19 @@ async function toggleDisabled(agent: Agent) {
 }
 
 onMounted(() => {
-  load()
+  load(false)
   offLive = onLive((event) => {
-    if (['agent_seen', 'agent_enrolled', 'update_status', 'agent_updated', 'agent_deleted'].includes(event.type)) {
+    if (event.type === 'agent_seen' && event.agent_id) {
+      const target = agents.value.find((a) => a.id === event.agent_id)
+      if (target) {
+        target.online = !target.disabled
+        target.last_seen = Date.now()
+        return
+      }
+    }
+    if (['agent_enrolled', 'update_status', 'agent_updated', 'agent_deleted'].includes(event.type)) {
       clearTimeout(refreshTimer)
-      refreshTimer = window.setTimeout(load, 900)
+      refreshTimer = window.setTimeout(() => load(true), 900)
     }
   })
 })
@@ -175,7 +183,7 @@ onBeforeUnmount(() => {
             <option value="disabled">Disabled</option>
           </select>
           <span class="faint" style="font-size: 12px; margin-left: auto">{{ filtered.length }} shown</span>
-          <button class="btn btn-sm" @click="load"><Icon name="refresh" :size="14" /> Refresh</button>
+          <button class="btn btn-sm" @click="load(true)"><Icon name="refresh" :size="14" /> Refresh</button>
         </div>
       </div>
       <div class="table-wrap">

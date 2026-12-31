@@ -96,8 +96,8 @@ async function loadAlerts() {
   }
 }
 
-async function loadHardwareHistory() {
-  loadingHw.value = true
+async function loadHardwareHistory(quiet = false) {
+  if (!quiet) loadingHw.value = true
   try {
     const res = await api<{
       active_parts: HardwarePart[]
@@ -330,7 +330,10 @@ onMounted(() => {
   loadAll()
   offLive = onLive((event) => {
     if (event.type === 'hardware_history_updated' && event.agent_id === id.value) {
-      loadHardwareHistory()
+      loadHardwareHistory(true)
+    } else if (event.type === 'agent_seen' && event.agent_id === id.value && agent.value) {
+      agent.value.online = !agent.value.disabled
+      agent.value.last_seen = Date.now()
     } else if (event.agent_id === id.value || event.type === 'alert_updated') {
       scheduleReload()
     }
@@ -476,7 +479,7 @@ onBeforeUnmount(() => {
               <p class="card-sub">Permanent record of monitors and hardware parts replaced, upgraded, or removed for 24+ hours.</p>
             </div>
             <div class="card-actions">
-              <button class="btn btn-sm" @click="loadHardwareHistory"><Icon name="refresh" :size="14" /> Refresh</button>
+              <button class="btn btn-sm" @click="loadHardwareHistory(true)"><Icon name="refresh" :size="14" /> Refresh</button>
             </div>
           </div>
           <div v-if="loadingHw" class="empty"><span class="spinner"></span> Loading hardware history…</div>

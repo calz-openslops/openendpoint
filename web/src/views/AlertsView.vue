@@ -44,8 +44,8 @@ const statuses = [
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const openTotal = computed(() => Object.values(openCounts.value).reduce((a, b) => a + b, 0))
 
-async function loadAlerts() {
-  loading.value = true
+async function loadAlerts(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const q = new URLSearchParams({ limit: String(pageSize), offset: String((page.value - 1) * pageSize) })
     if (status.value) q.set('status', status.value)
@@ -56,7 +56,7 @@ async function loadAlerts() {
     total.value = data.total
     openCounts.value = data.open_counts || {}
   } catch (e: any) {
-    toast(e?.message || 'Failed to load alerts', 'error')
+    if (!quiet) toast(e?.message || 'Failed to load alerts', 'error')
   } finally {
     loading.value = false
   }
@@ -125,7 +125,7 @@ async function confirmResolve() {
 
 function scheduleReload() {
   clearTimeout(reloadTimer)
-  reloadTimer = window.setTimeout(() => loadAlerts(), 900)
+  reloadTimer = window.setTimeout(() => loadAlerts(true), 900)
 }
 
 onMounted(() => {
@@ -149,7 +149,7 @@ onBeforeUnmount(() => {
         <p class="page-sub">Unified alert inbox across all tools — triage, acknowledge and resolve events.</p>
       </div>
       <div class="page-actions">
-        <button class="btn" @click="loadAlerts"><Icon name="refresh" :size="15" /> Refresh</button>
+        <button class="btn" @click="loadAlerts(true)"><Icon name="refresh" :size="15" /> Refresh</button>
         <RouterLink to="/tools/alerting/rules" class="btn btn-primary">
           <Icon name="settings" :size="15" /> Manage rules
         </RouterLink>

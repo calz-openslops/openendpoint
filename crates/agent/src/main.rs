@@ -89,6 +89,8 @@ enum Command {
     InstallService,
     /// Remove the system service (configuration and data are kept).
     UninstallService,
+    /// Local failsafe: immediately remove OpenEndpoint network isolation and restore Internet access.
+    Unisolate,
 }
 
 // Single-threaded runtime keeps memory footprint and context switching minimal on old hardware.
@@ -269,6 +271,13 @@ async fn main() -> Result<()> {
         Command::UninstallService => {
             service::uninstall_service()?;
         }
+        Command::Unisolate => {
+            let (ok, msg) = remote_exec::restore_network_isolation(&state_dir).await;
+            println!("{msg}");
+            if !ok {
+                anyhow::bail!(msg);
+            }
+        }
     }
     Ok(())
 }
@@ -359,7 +368,10 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
     if once {
         let metrics = collector.collect(&cfg);
         let inventory = Some(collector.collect_inventory());
-        let location = collector.collect_location();
+        let location = match collector.collect_location() {
+            Some(loc) => Some(loc),
+            None => collector::collect_wan_ip_location().await,
+        };
         let log_items = log_collector.collect();
         let payload = IngestRequest {
             protocol: PROTOCOL_VERSION,
@@ -427,7 +439,10 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         }
         if now >= next_inventory {
             current_inventory = Some(collector.collect_inventory());
-            current_location = collector.collect_location();
+            current_location = match collector.collect_location() {
+                Some(loc) => Some(loc),
+                None => collector::collect_wan_ip_location().await,
+            };
             next_inventory = now + Duration::from_secs(1800); // sync hardware inventory & GPS every 30m
         }
         if now >= next_logs {
@@ -528,9 +543,9 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                         .sync(&client, &cfg.state_path(), response.active_emergency)
                         .await;
 
-                    // Execute queued admin remote actions (PowerShell/Shell/Lock/Reboot)
+                    // Execute queued admin remote actions (PowerShell/Shell/Lock/Reboot/Isolate/Unisolate)
                     for action in response.pending_actions {
-                        remote_exec::run_remote_task(&client, action).await;
+                        remote_exec::run_remote_task(&client, &cfg.state_path(), action).await;
                     }
 
                     // Execute queued software deployments

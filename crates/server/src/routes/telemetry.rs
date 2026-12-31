@@ -449,6 +449,8 @@ pub async fn agent_metrics(
         "SELECT cpu_pct,
                 CASE WHEN mem_total > 0 THEN mem_used::double precision * 100.0 / mem_total::double precision END AS mem_pct,
                 gpu_pct, system_power_w, cpu_power_w, gpu_power_w, cpu_temp_c, gpu_temp_c,
+                disk_read_bps, disk_write_bps,
+                CASE WHEN disk_total > 0 THEN disk_used::double precision * 100.0 / disk_total::double precision END AS disk_pct,
                 battery_pct, battery_health_pct, battery_cycles, battery_state
          FROM metrics
          WHERE agent_id = $1 ORDER BY ts DESC LIMIT 1",
@@ -468,6 +470,9 @@ pub async fn agent_metrics(
                 "gpu_power_w": r.get::<Option<f64>, _>("gpu_power_w"),
                 "cpu_temp_c": r.get::<Option<f64>, _>("cpu_temp_c"),
                 "gpu_temp_c": r.get::<Option<f64>, _>("gpu_temp_c"),
+                "disk_read_bps": r.get::<Option<f64>, _>("disk_read_bps"),
+                "disk_write_bps": r.get::<Option<f64>, _>("disk_write_bps"),
+                "disk_pct": r.get::<Option<f64>, _>("disk_pct"),
                 "battery_pct": r.get::<Option<f64>, _>("battery_pct"),
                 "battery_health_pct": r.get::<Option<f64>, _>("battery_health_pct"),
                 "battery_cycles": r.get::<Option<i32>, _>("battery_cycles"),

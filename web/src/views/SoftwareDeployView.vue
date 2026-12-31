@@ -65,9 +65,20 @@ const pkgForm = reactive({
 })
 
 // Upload Direct Installer Modal (.msi, .exe, .deb, .sh, .ps1, .zip)
+const SILENT_PRESETS = [
+  { key: 'auto', label: 'Auto-detect silent flags (Recommended)', flags: 'auto' },
+  { key: 'inno', label: 'Inno Setup (.exe) — /VERYSILENT /NORESTART', flags: '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' },
+  { key: 'nsis', label: 'NSIS (.exe) — /S', flags: '/S' },
+  { key: 'wix', label: 'WiX / .NET / MSI Bootstrapper — /quiet /norestart', flags: '/quiet /norestart' },
+  { key: 'installshield', label: 'InstallShield (.exe) — /s /v"/qn /norestart"', flags: '/s /v"/qn /norestart"' },
+  { key: 'msi', label: 'MSI Package (.msi) — /qn /norestart', flags: '/qn /norestart' },
+  { key: 'custom', label: 'Custom flags…', flags: '' },
+]
 const showUpload = ref(false)
 const uploading = ref(false)
 const uploadFile = ref<File | null>(null)
+const uploadSilentPreset = ref('auto')
+const deployAfterUpload = ref(false)
 const uploadForm = reactive({
   name: '',
   version: '1.0.0',
@@ -75,6 +86,7 @@ const uploadForm = reactive({
   silent_args: '',
   notes: '',
 })
+const inspectingJob = ref<DeploymentJob | null>(null)
 
 // Deploy Modal (supports specific target computer or multi-select)
 const showDeploy = ref(false)
@@ -107,8 +119,8 @@ const eligibleComputers = computed(() => {
   })
 })
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const [p, j, f] = await Promise.all([
       api<{ packages: SoftwarePackage[] }>('/remote/packages'),
@@ -119,7 +131,7 @@ async function load() {
     jobs.value = j.jobs
     computers.value = f.agents
   } catch (e: any) {
-    toast(e?.message || 'Failed to load software deployment data', 'error')
+    if (!quiet) toast(e?.message || 'Failed to load software deployment data', 'error')
   } finally {
     loading.value = false
   }
@@ -152,11 +164,13 @@ async function createPackage() {
   }
 }
 
-function openUpload() {
+function openUpload(deployImmediately = false) {
   uploadFile.value = null
+  uploadSilentPreset.value = 'auto'
+  deployAfterUpload.value = deployImmediately || Boolean(preselectedAgent.value)
   uploadForm.name = ''
   uploadForm.version = '1.0.0'
-  uploadForm.os = 'windows'
+  uploadForm.os = preselectedAgent.value ? preselectedAgent.value.os.toLowerCase() : 'windows'
   uploadForm.silent_args = ''
   uploadForm.notes = ''
   showUpload.value = true
@@ -176,6 +190,9 @@ function onFileChange(e: Event) {
     } else if (lower.endsWith('.msi') || lower.endsWith('.exe') || lower.endsWith('.ps1')) {
       uploadForm.os = 'windows'
     }
+    if (lower.endsWith('.msi')) {
+      uploadSilentPreset.value = 'msi'
+    }
   }
 }
 
@@ -186,21 +203,48 @@ async function submitUpload() {
   }
   uploading.value = true
   try {
+    const preset = SILENT_PRESETS.find((p) => p.key === uploadSilentPreset.value)
+    const silentFlags =
+      uploadSilentPreset.value === 'custom'
+        ? uploadForm.silent_args.trim()
+        : (preset?.flags || 'auto')
     const fd = new FormData()
     fd.append('file', uploadFile.value)
     fd.append('name', uploadForm.name.trim() || uploadFile.value.name)
     fd.append('version', uploadForm.version.trim() || '1.0.0')
     fd.append('os', uploadForm.os)
-    fd.append('silent_args', uploadForm.silent_args.trim())
+    fd.append('silent_args', silentFlags)
     fd.append('notes', uploadForm.notes.trim())
-    await apiUpload('/remote/packages/upload', fd)
-    toast('Installer uploaded and ready to deploy via agent')
+    const uploaded = await apiUpload<{ id: string }>('/remote/packages/upload', fd)
+    if (deployAfterUpload.value && preselectedAgent.value && uploaded?.id) {
+      await api('/remote/deployments', {
+        method: 'POST',
+        body: { package_id: uploaded.id, agent_ids: [preselectedAgent.value.id] },
+      })
+      toast(`Installer uploaded and silent deployment queued for ${preselectedAgent.value.name}`)
+    } else {
+      toast('Installer uploaded and ready to deploy via agent')
+    }
     showUpload.value = false
     load()
   } catch (e: any) {
     toast(e?.message || 'Upload failed', 'error')
   } finally {
     uploading.value = false
+  }
+}
+
+async function retryJob(job: DeploymentJob) {
+  if (!job.package_id || !job.agent_id) return
+  try {
+    await api('/remote/deployments', {
+      method: 'POST',
+      body: { package_id: job.package_id, agent_ids: [job.agent_id] },
+    })
+    toast(`Re-queued ${job.package_name}`)
+    load()
+  } catch (e: any) {
+    toast(e?.message || 'Retry failed', 'error')
   }
 }
 
@@ -272,9 +316,9 @@ function statusClass(status: string) {
 }
 
 onMounted(() => {
-  load()
+  load(false)
   offLive = onLive((event) => {
-    if (event.type === 'deployments_changed') load()
+    if (event.type === 'deployments_changed') load(true)
   })
 })
 
@@ -289,11 +333,11 @@ onBeforeUnmount(() => offLive?.())
         <p class="page-sub">Upload installers or define commands and push software directly to any computer via the agent.</p>
       </div>
       <div class="page-actions">
-        <button class="btn" @click="load"><Icon name="refresh" :size="15" /> Refresh</button>
+        <button class="btn" @click="load(true)"><Icon name="refresh" :size="15" /> Refresh</button>
         <button v-if="admin" class="btn" @click="openNewPkg">
           <Icon name="terminal" :size="15" /> Add Command
         </button>
-        <button v-if="admin" class="btn btn-primary" @click="openUpload">
+        <button v-if="admin" class="btn btn-primary" @click="openUpload()">
           <Icon name="upload" :size="15" /> Upload Installer
         </button>
       </div>
@@ -303,13 +347,18 @@ onBeforeUnmount(() => offLive?.())
 
     <!-- Target Computer Highlight Banner when navigated from Remote Portal -->
     <div v-if="preselectedAgent" class="card mb" style="padding: 12px 16px; border-color: var(--primary-ink)">
-      <div class="between wrap">
-        <div class="inline">
+      <div class="between wrap" style="gap: 10px">
+        <div class="inline wrap">
           <span class="badge badge-info">Target Computer</span>
           <strong>{{ preselectedAgent.name }}</strong>
-          <span class="faint">({{ preselectedAgent.hostname }} · {{ preselectedAgent.os }}) — click <strong>Deploy</strong> on any package below to push directly to this computer.</span>
+          <span class="faint">({{ preselectedAgent.hostname }} · {{ preselectedAgent.os }})</span>
         </div>
-        <button class="btn btn-sm" @click="router.replace('/tools/remote/software')">Clear target</button>
+        <div class="inline" style="gap: 8px">
+          <button v-if="admin" class="btn btn-sm btn-primary" @click="openUpload(true)">
+            <Icon name="upload" :size="13" /> Upload &amp; Deploy .exe Now
+          </button>
+          <button class="btn btn-sm" @click="router.replace('/tools/remote/software')">Clear target</button>
+        </div>
       </div>
     </div>
 
@@ -345,7 +394,7 @@ onBeforeUnmount(() => offLive?.())
                     Upload an installer file (`.msi`, `.exe`, `.deb`, `.ps1`) or add a `winget` / silent command to deploy directly to any computer.
                   </p>
                   <div v-if="admin" class="inline" style="justify-content: center; gap: 8px">
-                    <button class="btn btn-primary btn-sm" @click="openUpload"><Icon name="upload" :size="14" /> Upload Installer</button>
+                    <button class="btn btn-primary btn-sm" @click="openUpload()"><Icon name="upload" :size="14" /> Upload Installer</button>
                     <button class="btn btn-sm" @click="openNewPkg">Add Command</button>
                   </div>
                 </div>
@@ -414,9 +463,13 @@ onBeforeUnmount(() => offLive?.())
               <td>{{ j.agent_name || j.agent_hostname || 'Unknown' }}</td>
               <td><span class="badge" :class="statusClass(j.status)">{{ j.status }}</span></td>
               <td class="muted">{{ j.created_by }}</td>
-              <td class="faint">{{ j.output || '—' }}</td>
+              <td class="faint" style="max-width: 340px">
+                <div class="truncate mono" style="font-size: 11.5px" :title="j.output">{{ j.output || '—' }}</div>
+              </td>
               <td>
                 <div class="cell-actions">
+                  <button v-if="j.output" class="btn btn-sm" @click="inspectingJob = j">Output</button>
+                  <button v-if="operator && j.status === 'failed' && j.package_id && j.agent_id" class="btn btn-sm" @click="retryJob(j)">Retry</button>
                   <button v-if="operator && j.status === 'queued'" class="btn btn-sm" @click="cancelJob(j)">Cancel</button>
                 </div>
               </td>
@@ -430,7 +483,7 @@ onBeforeUnmount(() => offLive?.())
     <Modal
       :open="showUpload"
       title="Upload Software Installer"
-      subtitle="Upload .msi, .exe, .deb, .rpm, .ps1, .sh or .zip (up to 120 MB) to push directly to computers via agent."
+      subtitle="Upload .exe, .msi, .deb, .rpm, .ps1, .sh or .zip (up to 250 MB) for silent deployment via agent."
       width="560px"
       @close="showUpload = false"
     >
@@ -462,19 +515,29 @@ onBeforeUnmount(() => offLive?.())
             </select>
           </div>
           <div class="field">
-            <label class="label">Silent install flags (optional)</label>
-            <input v-model="uploadForm.silent_args" class="input mono" placeholder="/S  or  /qn /norestart" />
+            <label class="label">Silent install mode</label>
+            <select v-model="uploadSilentPreset" class="select">
+              <option v-for="p in SILENT_PRESETS" :key="p.key" :value="p.key">{{ p.label }}</option>
+            </select>
           </div>
+        </div>
+        <div v-if="uploadSilentPreset === 'custom'" class="field">
+          <label class="label">Custom silent flags</label>
+          <input v-model="uploadForm.silent_args" class="input mono" placeholder="/S  or  /VERYSILENT /NORESTART  or  /qn /norestart" />
         </div>
         <div class="field">
           <label class="label">Notes (optional)</label>
           <input v-model="uploadForm.notes" class="input" placeholder="Deployment notes…" />
         </div>
+        <label v-if="preselectedAgent" class="check">
+          <input v-model="deployAfterUpload" type="checkbox" />
+          <span>Deploy silently to <strong>{{ preselectedAgent.name }}</strong> immediately after upload</span>
+        </label>
       </div>
       <template #footer>
         <button class="btn" @click="showUpload = false">Cancel</button>
         <button class="btn btn-primary" :disabled="uploading || !uploadFile" @click="submitUpload">
-          {{ uploading ? 'Uploading…' : 'Upload Package' }}
+          {{ uploading ? 'Uploading…' : deployAfterUpload && preselectedAgent ? `Upload & Deploy to ${preselectedAgent.name}` : 'Upload Package' }}
         </button>
       </template>
     </Modal>
@@ -563,6 +626,24 @@ onBeforeUnmount(() => offLive?.())
         <button class="btn btn-primary" :disabled="deploying || !selectedAgents.length" @click="submitDeploy">
           {{ deploying ? 'Queueing…' : `Deploy via Agent (${selectedAgents.length})` }}
         </button>
+      </template>
+    </Modal>
+
+    <!-- Full Deployment Output Modal -->
+    <Modal
+      :open="Boolean(inspectingJob)"
+      :title="inspectingJob ? `${inspectingJob.package_name} · ${inspectingJob.agent_name || inspectingJob.agent_hostname || ''}` : ''"
+      :subtitle="inspectingJob ? `Status: ${inspectingJob.status} · ${fmtDateTime(inspectingJob.updated_at)}` : ''"
+      width="620px"
+      @close="inspectingJob = null"
+    >
+      <pre
+        v-if="inspectingJob"
+        class="mono"
+        style="margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; padding: 12px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); max-height: 360px; overflow: auto"
+      >{{ inspectingJob.output }}</pre>
+      <template #footer>
+        <button class="btn btn-primary" @click="inspectingJob = null">Close</button>
       </template>
     </Modal>
   </div>

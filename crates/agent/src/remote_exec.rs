@@ -59,13 +59,15 @@ impl EmergencyController {
     }
 }
 
-/// Execute a queued admin remote command (PowerShell / Shell / Lock / Reboot / Display Portal).
-pub async fn run_remote_task(client: &ApiClient, task: AgentRemoteTask) {
+/// Execute a queued admin remote command (PowerShell / Shell / Lock / Reboot / Isolate / Unisolate / Display Portal).
+pub async fn run_remote_task(client: &ApiClient, state_dir: &Path, task: AgentRemoteTask) {
     info!(id = %task.id, kind = %task.kind, "executing remote admin action");
     let (ok, output) = match task.kind.as_str() {
         "powershell" | "shell" => run_admin_shell(&task.command).await,
         "lock" => run_lock().await,
         "reboot" => run_reboot().await,
+        "isolate" => apply_network_isolation(client, state_dir).await,
+        "unisolate" => restore_network_isolation(state_dir).await,
         "display_portal" => (
             true,
             format!(
@@ -120,40 +122,283 @@ async fn execute_deploy(
                 return (false, "installer SHA-256 verification failed".into());
             }
         }
-        let work_dir = state_dir.join("deploy");
-        if let Err(e) = std::fs::create_dir_all(&work_dir) {
-            return (false, format!("failed to create deploy dir: {e}"));
-        }
         let filename = if task.filename.is_empty() {
             "installer.bin"
         } else {
             &task.filename
         };
-        let file_path = work_dir.join(filename);
-        if let Err(e) = std::fs::write(&file_path, &bytes) {
-            return (false, format!("failed to write installer: {e}"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755));
-        }
-
-        let cmd = if !task.install_cmd.is_empty() {
-            task.install_cmd
-                .replace(filename, &file_path.to_string_lossy())
-        } else {
-            format!("\"{}\" {}", file_path.display(), task.silent_args)
-        };
-        let res = run_admin_shell(&cmd).await;
-        let _ = std::fs::remove_file(&file_path);
-        return res;
+        return run_downloaded_installer(state_dir, filename, &bytes, &task.silent_args).await;
     }
 
-    run_admin_shell(&task.install_cmd).await
+    // Direct URL package (e.g. https://.../setup.exe or .msi) — download and run silently!
+    if task.source_type == "url"
+        || task.install_cmd.starts_with("http://")
+        || task.install_cmd.starts_with("https://")
+    {
+        let url = task.install_cmd.trim();
+        let http = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .user_agent(format!("openendpoint-agent/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return (false, format!("http client error: {e}")),
+        };
+        let resp = match http.get(url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => return (false, format!("download failed: HTTP {}", r.status())),
+            Err(e) => return (false, format!("download failed: {e}")),
+        };
+        let bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => return (false, format!("failed reading installer body: {e}")),
+        };
+        let guessed_name = url
+            .split('?')
+            .next()
+            .unwrap_or(url)
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty() && s.contains('.'))
+            .unwrap_or(if cfg!(windows) { "installer.exe" } else { "installer.sh" });
+        let safe_name: String = guessed_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(96)
+            .collect();
+        return run_downloaded_installer(state_dir, &safe_name, &bytes, &task.silent_args).await;
+    }
+
+    run_admin_shell_with_timeout(&task.install_cmd, 600).await
+}
+
+/// Write a downloaded installer to disk, select/auto-detect silent flags, execute directly
+/// without shell-quoting bugs, and clean up afterwards.
+async fn run_downloaded_installer(
+    state_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    silent_args: &str,
+) -> (bool, String) {
+    let work_dir = state_dir.join("deploy");
+    if let Err(e) = std::fs::create_dir_all(&work_dir) {
+        return (false, format!("failed to create deploy dir: {e}"));
+    }
+    let file_path = work_dir.join(filename);
+    if let Err(e) = std::fs::write(&file_path, bytes) {
+        return (false, format!("failed to write installer: {e}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let lower = filename.to_ascii_lowercase();
+    let res = if cfg!(windows) && lower.ends_with(".exe") {
+        let trimmed = silent_args.trim();
+        let (detected_kind, args): (&str, Vec<String>) =
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                let (kind, auto_args) = detect_exe_silent_args(bytes);
+                (kind, auto_args.into_iter().map(String::from).collect())
+            } else {
+                ("custom", split_cmdline_args(trimmed))
+            };
+        info!(
+            file = %filename,
+            installer_type = detected_kind,
+            args = ?args,
+            "running Windows .exe installer silently"
+        );
+        run_direct_installer(&file_path, &args, 600, Some(detected_kind)).await
+    } else if cfg!(windows) && lower.ends_with(".msi") {
+        let trimmed = silent_args.trim();
+        let mut args = vec!["/i".to_string(), file_path.to_string_lossy().to_string()];
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            args.push("/qn".into());
+            args.push("/norestart".into());
+        } else {
+            args.extend(split_cmdline_args(trimmed));
+        }
+        run_direct_installer(Path::new("msiexec.exe"), &args, 600, Some("MSI")).await
+    } else if cfg!(windows) && lower.ends_with(".ps1") {
+        let mut args = vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-ExecutionPolicy".into(),
+            "Bypass".into(),
+            "-File".into(),
+            file_path.to_string_lossy().to_string(),
+        ];
+        if !silent_args.trim().is_empty() {
+            args.extend(split_cmdline_args(silent_args.trim()));
+        }
+        run_direct_installer(Path::new("powershell.exe"), &args, 600, Some("PowerShell")).await
+    } else if cfg!(windows) && (lower.ends_with(".bat") || lower.ends_with(".cmd")) {
+        let mut args = vec!["/C".into(), file_path.to_string_lossy().to_string()];
+        if !silent_args.trim().is_empty() {
+            args.extend(split_cmdline_args(silent_args.trim()));
+        }
+        run_direct_installer(Path::new("cmd.exe"), &args, 600, Some("Batch")).await
+    } else if !cfg!(windows) && lower.ends_with(".deb") {
+        let cmd = format!(
+            "DEBIAN_FRONTEND=noninteractive dpkg -i '{}' && DEBIAN_FRONTEND=noninteractive apt-get -f install -y",
+            file_path.display()
+        );
+        run_admin_shell_with_timeout(&cmd, 600).await
+    } else if !cfg!(windows) && lower.ends_with(".rpm") {
+        let cmd = format!("rpm -Uvh --replacepkgs '{}'", file_path.display());
+        run_admin_shell_with_timeout(&cmd, 600).await
+    } else if !cfg!(windows) && lower.ends_with(".sh") {
+        let cmd = format!("bash '{}' {}", file_path.display(), silent_args.trim());
+        run_admin_shell_with_timeout(&cmd, 600).await
+    } else {
+        let args = split_cmdline_args(silent_args.trim());
+        run_direct_installer(&file_path, &args, 600, None).await
+    };
+
+    let _ = std::fs::remove_file(&file_path);
+    res
+}
+
+/// Inspect a Windows `.exe` binary for well-known installer signatures and choose the matching silent flags.
+fn detect_exe_silent_args(bytes: &[u8]) -> (&'static str, Vec<&'static str>) {
+    let contains_ascii = |needle: &[u8]| {
+        if needle.is_empty() || bytes.len() < needle.len() {
+            return false;
+        }
+        bytes.windows(needle.len()).any(|w| w == needle)
+    };
+    let contains_utf16le = |s: &str| {
+        let pat: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        if pat.is_empty() || bytes.len() < pat.len() {
+            return false;
+        }
+        bytes.windows(pat.len()).any(|w| w == pat.as_slice())
+    };
+
+    if contains_ascii(b"Inno Setup") || contains_utf16le("Inno Setup") {
+        return (
+            "Inno Setup",
+            vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
+        );
+    }
+    if contains_ascii(b"NullsoftInst")
+        || contains_ascii(b"Nullsoft.NSIS")
+        || contains_utf16le("Nullsoft")
+    {
+        return ("NSIS", vec!["/S"]);
+    }
+    if contains_ascii(b".wixburn")
+        || contains_ascii(b"WixBundle")
+        || contains_utf16le("WixBundle")
+    {
+        return ("WiX Burn", vec!["/quiet", "/norestart"]);
+    }
+    if contains_ascii(b"InstallShield") || contains_utf16le("InstallShield") {
+        return ("InstallShield", vec!["/s", "/v/qn /norestart"]);
+    }
+    if contains_ascii(b"SquirrelTemp") || contains_utf16le("SquirrelTemp") {
+        return ("Squirrel", vec!["--silent"]);
+    }
+    if contains_ascii(b"OpenEndpoint") && contains_ascii(b"openendpoint-agent") {
+        return ("OpenEndpoint Installer", vec!["--silent"]);
+    }
+    ("Generic EXE", vec!["/S"])
+}
+
+/// Tokenize command-line arguments respecting double/single quotes.
+fn split_cmdline_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+async fn run_direct_installer(
+    program: &Path,
+    args: &[String],
+    timeout_secs: u64,
+    label: Option<&str>,
+) -> (bool, String) {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let prefix = label
+        .map(|l| format!("[{l} · {}] ", args.join(" ")))
+        .unwrap_or_default();
+
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let code = out.status.code().unwrap_or(-1);
+            // Windows installers return 0 (OK) or 3010 (OK, reboot required) or 1641 (OK, reboot initiated)
+            let ok = out.status.success() || matches!(code, 3010 | 1641);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = if stderr.trim().is_empty() {
+                stdout.trim().to_string()
+            } else if stdout.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                format!("{}\n--- stderr ---\n{}", stdout.trim(), stderr.trim())
+            };
+            let msg = if combined.is_empty() {
+                if code == 3010 {
+                    format!("{prefix}Installed silently (exit 3010 — reboot recommended)")
+                } else if ok {
+                    format!("{prefix}Installed silently (exit {code})")
+                } else {
+                    format!("{prefix}Installer failed with exit code {code}")
+                }
+            } else {
+                format!("{prefix}{combined} (exit {code})")
+                    .chars()
+                    .take(7500)
+                    .collect()
+            };
+            (ok, msg)
+        }
+        Ok(Err(e)) => (false, format!("{prefix}failed to launch installer: {e}")),
+        Err(_) => (
+            false,
+            format!("{prefix}installer timed out after {timeout_secs}s (check silent flags for this .exe)"),
+        ),
+    }
 }
 
 async fn run_admin_shell(cmd: &str) -> (bool, String) {
+    run_admin_shell_with_timeout(cmd, 120).await
+}
+
+async fn run_admin_shell_with_timeout(cmd: &str, timeout_secs: u64) -> (bool, String) {
     if cmd.trim().is_empty() {
         return (false, "empty command".into());
     }
@@ -182,7 +427,7 @@ async fn run_admin_shell(cmd: &str) -> (bool, String) {
         c.output()
     };
 
-    match tokio::time::timeout(Duration::from_secs(120), fut).await {
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -201,7 +446,7 @@ async fn run_admin_shell(cmd: &str) -> (bool, String) {
             (out.status.success(), msg)
         }
         Ok(Err(e)) => (false, format!("failed to launch command: {e}")),
-        Err(_) => (false, "command timed out after 120 seconds".into()),
+        Err(_) => (false, format!("command timed out after {timeout_secs} seconds")),
     }
 }
 
@@ -225,6 +470,314 @@ async fn run_reboot() -> (bool, String) {
     {
         run_admin_shell("shutdown -r +0 'OpenEndpoint administrator reboot' 2>/dev/null || systemctl reboot").await
     }
+}
+
+// ---------------------------------------------------------------------------
+// Failsafe Network Isolation (Block Internet while keeping OpenEndpoint HTTPS/HTTP channel alive)
+// ---------------------------------------------------------------------------
+
+/// Parse `https://host:port/...` or `http://host:port/...` into `(host, port, is_https)`.
+fn parse_server_endpoint(base_url: &str) -> Option<(String, u16, bool)> {
+    let trimmed = base_url.trim();
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest).trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let default_port = if is_https { 443 } else { 80 };
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (host, tail) = after_open.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return Some((host.to_string(), port, is_https));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            return Some((host.to_string(), port, is_https));
+        }
+    }
+    Some((authority.to_string(), default_port, is_https))
+}
+
+/// Apply failsafe network isolation: blocks all inbound & outbound Internet/LAN traffic
+/// except the OpenEndpoint server channel (supports both HTTPS domains/Cloudflare and HTTP LAN IPs).
+/// Immediately runs a live `/api/health` self-test and automatically rolls back if connectivity fails!
+pub async fn apply_network_isolation(client: &ApiClient, state_dir: &Path) -> (bool, String) {
+    let Some((host, port, is_https)) = parse_server_endpoint(&client.base) else {
+        return (
+            false,
+            format!("cannot parse server URL '{}' for isolation allowlist", client.base),
+        );
+    };
+    let proto_label = if is_https { "HTTPS" } else { "HTTP" };
+    let _ = std::fs::create_dir_all(state_dir);
+
+    let (applied, apply_msg) = apply_os_isolation(state_dir, &host, port).await;
+    if !applied {
+        return (false, format!("failed to apply firewall isolation: {apply_msg}"));
+    }
+
+    // CRITICAL FAILSAFE: verify the agent can still reach OpenEndpoint over HTTPS/HTTP!
+    // If unreachable after 3 attempts, roll back immediately so the endpoint is NEVER stranded.
+    let mut verified = false;
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        match client.check_health().await {
+            Ok(()) => {
+                verified = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                warn!(attempt, error = %last_err, "isolation connectivity self-test failed; retrying");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+
+    if !verified {
+        warn!("isolation self-test could not reach server — rolling back automatically!");
+        let (_, rb_msg) = restore_network_isolation(state_dir).await;
+        return (
+            false,
+            format!(
+                "Safety rollback triggered: could not verify {proto_label} connection to {host}:{port} after isolating ({last_err}). Firewall restored ({rb_msg})."
+            ),
+        );
+    }
+
+    info!(host = %host, port, proto = proto_label, "endpoint network isolated; OpenEndpoint channel verified");
+    (
+        true,
+        format!(
+            "Internet blocked (all other inbound/outbound traffic dropped). OpenEndpoint {proto_label} channel ({host}:{port}) verified active."
+        ),
+    )
+}
+
+/// Restore full normal Internet/LAN access on an isolated endpoint.
+pub async fn restore_network_isolation(state_dir: &Path) -> (bool, String) {
+    let (ok, msg) = restore_os_isolation(state_dir).await;
+    if ok {
+        info!("endpoint network isolation removed; Internet restored");
+    } else {
+        warn!(error = %msg, "failed to restore network isolation cleanly");
+    }
+    (ok, msg)
+}
+
+#[cfg(windows)]
+async fn apply_os_isolation(state_dir: &Path, _host: &str, port: u16) -> (bool, String) {
+    let agent_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| r"C:\Program Files\OpenEndpoint\openendpoint-agent.exe".to_string());
+    let state_file = state_dir
+        .join("isolation_state.json")
+        .to_string_lossy()
+        .to_string();
+
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$stateFile = {state_file}
+$agentExe = {agent_exe}
+$port = {port}
+$group = 'OpenEndpoint-Isolate'
+
+# 1) Save original firewall profile settings once so Restore restores the exact baseline
+if (-not (Test-Path $stateFile)) {{
+  $saved = @(Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction)
+  $saved | ConvertTo-Json -Depth 3 | Set-Content -Path $stateFile -Encoding UTF8
+}}
+
+# 2) Clear any previous OpenEndpoint isolation rules
+Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+
+# 3) Add surgical ALLOW rules ONLY for OpenEndpoint agent, DNS, DHCP, and Loopback
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - Agent Server Channel' -Group $group -Direction Outbound -Action Allow -Program $agentExe -Protocol TCP -RemotePort $port -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - Agent DNS UDP' -Group $group -Direction Outbound -Action Allow -Program $agentExe -Protocol UDP -RemotePort 53 -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - Agent DNS TCP' -Group $group -Direction Outbound -Action Allow -Program $agentExe -Protocol TCP -RemotePort 53 -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - Windows DNS Client UDP' -Group $group -Direction Outbound -Action Allow -Service Dnscache -Protocol UDP -RemotePort 53 -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - Windows DNS Client TCP' -Group $group -Direction Outbound -Action Allow -Service Dnscache -Protocol TCP -RemotePort 53 -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - DHCP' -Group $group -Direction Outbound -Action Allow -Protocol UDP -LocalPort 68 -RemotePort 67 -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - Loopback Out' -Group $group -Direction Outbound -Action Allow -RemoteAddress 127.0.0.1,::1 -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'OpenEndpoint Isolate - Loopback In' -Group $group -Direction Inbound -Action Allow -RemoteAddress 127.0.0.1,::1 -Profile Any | Out-Null
+
+# 4) Enforce default-deny inbound and outbound on Domain, Private, and Public profiles
+Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Block
+Write-Output 'Windows Defender Firewall isolation active'
+"#,
+        state_file = ps_quote(&state_file),
+        agent_exe = ps_quote(&agent_exe),
+        port = port,
+    );
+
+    run_admin_shell(&script).await
+}
+
+#[cfg(windows)]
+async fn restore_os_isolation(state_dir: &Path) -> (bool, String) {
+    let state_file = state_dir
+        .join("isolation_state.json")
+        .to_string_lossy()
+        .to_string();
+
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$stateFile = {state_file}
+$group = 'OpenEndpoint-Isolate'
+
+# 1) Remove all OpenEndpoint isolation rules
+Get-NetFirewallRule -Group $group | Remove-NetFirewallRule
+
+# 2) Restore saved original firewall profile settings (or safe Windows defaults if state file missing)
+$restored = $false
+if (Test-Path $stateFile) {{
+  try {{
+    $saved = Get-Content -Path $stateFile -Raw | ConvertFrom-Json
+    foreach ($p in @($saved)) {{
+      if ($p.Name) {{
+        $en = if ($p.Enabled -eq 1 -or $p.Enabled -eq $true -or "$($p.Enabled)" -eq 'True') {{ 'True' }} else {{ 'False' }}
+        $inAct = switch ("$($p.DefaultInboundAction)") {{ '2' {{ 'Allow' }} '4' {{ 'Block' }} 'Allow' {{ 'Allow' }} 'Block' {{ 'Block' }} default {{ 'Block' }} }}
+        $outAct = switch ("$($p.DefaultOutboundAction)") {{ '2' {{ 'Allow' }} '4' {{ 'Block' }} 'Allow' {{ 'Allow' }} 'Block' {{ 'Block' }} default {{ 'Allow' }} }}
+        Set-NetFirewallProfile -Name $p.Name -Enabled $en -DefaultInboundAction $inAct -DefaultOutboundAction $outAct
+      }}
+    }}
+    Remove-Item -Path $stateFile -Force
+    $restored = $true
+  }} catch {{}}
+}}
+if (-not $restored) {{
+  Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultInboundAction Block -DefaultOutboundAction Allow
+}}
+Write-Output 'Internet restored and Windows Firewall baseline reinstated'
+"#,
+        state_file = ps_quote(&state_file),
+    );
+
+    run_admin_shell(&script).await
+}
+
+#[cfg(target_os = "linux")]
+async fn apply_os_isolation(_state_dir: &Path, host: &str, port: u16) -> (bool, String) {
+    let mut v4_ips: Vec<String> = Vec::new();
+    let mut v6_ips: Vec<String> = Vec::new();
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        for addr in addrs {
+            match addr.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    let s = ip.to_string();
+                    if !v4_ips.contains(&s) {
+                        v4_ips.push(s);
+                    }
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let s = ip.to_string();
+                    if !v6_ips.contains(&s) {
+                        v6_ips.push(s);
+                    }
+                }
+            }
+        }
+    }
+    if v4_ips.is_empty() && v6_ips.is_empty() {
+        return (false, format!("could not resolve server host '{host}'"));
+    }
+
+    let mut script = String::from(
+        "set -e\n\
+         iptables -N OE_ISO_OUT 2>/dev/null || iptables -F OE_ISO_OUT\n\
+         iptables -N OE_ISO_IN 2>/dev/null || iptables -F OE_ISO_IN\n\
+         iptables -D OUTPUT -j OE_ISO_OUT 2>/dev/null || true\n\
+         iptables -D INPUT -j OE_ISO_IN 2>/dev/null || true\n\
+         iptables -A OE_ISO_OUT -o lo -j RETURN\n\
+         iptables -A OE_ISO_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n\
+         iptables -A OE_ISO_OUT -p udp --dport 53 -j RETURN\n\
+         iptables -A OE_ISO_OUT -p tcp --dport 53 -j RETURN\n\
+         iptables -A OE_ISO_OUT -p udp --sport 68 --dport 67 -j RETURN\n",
+    );
+    for ip in &v4_ips {
+        script.push_str(&format!(
+            "iptables -A OE_ISO_OUT -d {ip} -p tcp --dport {port} -j RETURN\n"
+        ));
+    }
+    script.push_str(
+        "iptables -A OE_ISO_OUT -j DROP\n\
+         iptables -A OE_ISO_IN -i lo -j RETURN\n\
+         iptables -A OE_ISO_IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n\
+         iptables -A OE_ISO_IN -j DROP\n\
+         iptables -I OUTPUT 1 -j OE_ISO_OUT\n\
+         iptables -I INPUT 1 -j OE_ISO_IN\n",
+    );
+    if !v6_ips.is_empty() {
+        script.push_str(
+            "if command -v ip6tables >/dev/null 2>&1; then\n\
+               ip6tables -N OE_ISO_OUT 2>/dev/null || ip6tables -F OE_ISO_OUT\n\
+               ip6tables -N OE_ISO_IN 2>/dev/null || ip6tables -F OE_ISO_IN\n\
+               ip6tables -D OUTPUT -j OE_ISO_OUT 2>/dev/null || true\n\
+               ip6tables -D INPUT -j OE_ISO_IN 2>/dev/null || true\n\
+               ip6tables -A OE_ISO_OUT -o lo -j RETURN\n\
+               ip6tables -A OE_ISO_OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n\
+               ip6tables -A OE_ISO_OUT -p udp --dport 53 -j RETURN\n\
+               ip6tables -A OE_ISO_OUT -p tcp --dport 53 -j RETURN\n",
+        );
+        for ip in &v6_ips {
+            script.push_str(&format!(
+                "  ip6tables -A OE_ISO_OUT -d {ip} -p tcp --dport {port} -j RETURN\n"
+            ));
+        }
+        script.push_str(
+            "  ip6tables -A OE_ISO_OUT -j DROP\n\
+               ip6tables -A OE_ISO_IN -i lo -j RETURN\n\
+               ip6tables -A OE_ISO_IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN\n\
+               ip6tables -A OE_ISO_IN -j DROP\n\
+               ip6tables -I OUTPUT 1 -j OE_ISO_OUT\n\
+               ip6tables -I INPUT 1 -j OE_ISO_IN\n\
+             fi\n",
+        );
+    }
+    script.push_str("echo 'Linux iptables network isolation active'\n");
+    run_admin_shell(&script).await
+}
+
+#[cfg(target_os = "linux")]
+async fn restore_os_isolation(_state_dir: &Path) -> (bool, String) {
+    let script = "\
+        iptables -D OUTPUT -j OE_ISO_OUT 2>/dev/null || true\n\
+        iptables -D INPUT -j OE_ISO_IN 2>/dev/null || true\n\
+        iptables -F OE_ISO_OUT 2>/dev/null || true\n\
+        iptables -X OE_ISO_OUT 2>/dev/null || true\n\
+        iptables -F OE_ISO_IN 2>/dev/null || true\n\
+        iptables -X OE_ISO_IN 2>/dev/null || true\n\
+        if command -v ip6tables >/dev/null 2>&1; then\n\
+          ip6tables -D OUTPUT -j OE_ISO_OUT 2>/dev/null || true\n\
+          ip6tables -D INPUT -j OE_ISO_IN 2>/dev/null || true\n\
+          ip6tables -F OE_ISO_OUT 2>/dev/null || true\n\
+          ip6tables -X OE_ISO_OUT 2>/dev/null || true\n\
+          ip6tables -F OE_ISO_IN 2>/dev/null || true\n\
+          ip6tables -X OE_ISO_IN 2>/dev/null || true\n\
+        fi\n\
+        echo 'Internet restored and Linux isolation rules removed'\n";
+    run_admin_shell(script).await
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+async fn apply_os_isolation(_state_dir: &Path, _host: &str, _port: u16) -> (bool, String) {
+    (false, "network isolation is supported on Windows and Linux".into())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+async fn restore_os_isolation(_state_dir: &Path) -> (bool, String) {
+    (true, "nothing to restore on this OS".into())
 }
 
 #[cfg(windows)]

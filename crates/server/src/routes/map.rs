@@ -1,8 +1,9 @@
 use crate::auth::{require_operator, Claims};
 use crate::error::{ApiResult, AppError};
 use crate::routes::agents::{audit, AgentRow};
-use crate::state::SharedState;
+use crate::state::{get_setting, SharedState};
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::{Extension, Json};
 use openendpoint_common::DeviceLocation;
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,219 @@ pub fn is_public_ip(ip_str: &str) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80)
         }
     }
+}
+
+/// Returns true if two IPv4 addresses sit in the same /16 (catches non-RFC1918 office LANs like 172.10.x.x).
+fn same_ipv4_slash16(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(va), IpAddr::V4(vb)) => {
+            let oa = va.octets();
+            let ob = vb.octets();
+            oa[0] == ob[0] && oa[1] == ob[1]
+        }
+        _ => false,
+    }
+}
+
+fn parse_url_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    host.parse().ok()
+}
+
+/// Returns true only when `ip_str` is genuinely a public Internet IP — excluding RFC1918/CGNAT,
+/// direct LAN peers sharing the server's non-RFC1918 subnet (e.g. 172.10.10.x), and the agent's own NIC IPs.
+pub async fn is_geolocatable_public_ip(
+    state: &SharedState,
+    ip_str: &str,
+    from_proxy: bool,
+    host_ip: Option<IpAddr>,
+    connected_via: &str,
+    agent_macs: Option<&Value>,
+) -> bool {
+    if !is_public_ip(ip_str) {
+        return false;
+    }
+    let Ok(client_ip) = ip_str.trim().parse::<IpAddr>() else {
+        return false;
+    };
+
+    // If direct (no reverse-proxy forwarded IP) and the client shares the server's Host IP /16,
+    // it is a local LAN peer (even if the LAN uses a non-RFC1918 range like 172.10.10.0/24).
+    if !from_proxy {
+        if let Some(hip) = host_ip {
+            if same_ipv4_slash16(client_ip, hip) {
+                return false;
+            }
+        }
+    }
+
+    // If connected via plain HTTP (typical local LAN), also compare against configured server_url IP.
+    if connected_via != "https" {
+        for key in ["server_url", "public_server_url"] {
+            if let Ok(Some(val)) = get_setting(state, key).await {
+                if let Some(sip) = parse_url_ip(&val) {
+                    if same_ipv4_slash16(client_ip, sip) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    // If the client IP matches one of the agent's own reported local NIC IPs and is not via HTTPS proxy, treat as LAN.
+    if !from_proxy {
+        if let Some(arr) = agent_macs.and_then(|v| v.as_array()) {
+            for entry in arr {
+                if let Some(nic_ip) = entry.get("ip").and_then(|x| x.as_str()) {
+                    if nic_ip.trim() == ip_str.trim() {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// 100% free reverse geocoding for GPS / Wi-Fi fixes (OpenStreetMap Nominatim -> BigDataCloud fallback),
+/// cached for 7 days in Redis rounded to ~110 m so Nominatim rate limits are always respected.
+pub async fn reverse_geocode(state: &SharedState, lat: f64, lng: f64) -> Option<String> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+        return None;
+    }
+    let cache_key = format!("oe:revgeo:{lat:.3}:{lng:.3}");
+    if let Some(cached) = state.cache.get_json::<String>(&cache_key).await {
+        if !cached.is_empty() {
+            return Some(cached);
+        }
+    }
+
+    // 1) OpenStreetMap Nominatim (free, no key)
+    let nom_url = format!(
+        "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={lat:.5}&lon={lng:.5}&zoom=10&accept-language=en"
+    );
+    if let Ok(res) = state
+        .http
+        .get(&nom_url)
+        .header(
+            "User-Agent",
+            format!(
+                "openendpoint/{} (https://github.com/calz-openslops/openendpoint)",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                if let Some(addr) = v.get("address") {
+                    let city = addr
+                        .get("city")
+                        .or_else(|| addr.get("town"))
+                        .or_else(|| addr.get("village"))
+                        .or_else(|| addr.get("municipality"))
+                        .or_else(|| addr.get("state_district"))
+                        .or_else(|| addr.get("county"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let state_name = addr
+                        .get("state")
+                        .or_else(|| addr.get("region"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let country = addr
+                        .get("country")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let mut parts: Vec<&str> = Vec::new();
+                    if !city.is_empty() {
+                        parts.push(city);
+                    }
+                    if !state_name.is_empty() && !state_name.eq_ignore_ascii_case(city) {
+                        parts.push(state_name);
+                    }
+                    if !country.is_empty() {
+                        parts.push(country);
+                    }
+                    if !parts.is_empty() {
+                        let label = parts.join(", ");
+                        state.cache.set_json(&cache_key, &label, 7 * 86_400).await;
+                        return Some(label);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) BigDataCloud free reverse geocode fallback (no key)
+    let bdc_url = format!(
+        "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat:.5}&longitude={lng:.5}&localityLanguage=en"
+    );
+    if let Ok(res) = state
+        .http
+        .get(&bdc_url)
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if res.status().is_success() {
+            if let Ok(v) = res.json::<Value>().await {
+                let city = v
+                    .get("city")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| v.get("locality").and_then(|x| x.as_str()))
+                    .unwrap_or("")
+                    .trim();
+                let region = v
+                    .get("principalSubdivision")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let country = v
+                    .get("countryName")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let mut parts: Vec<&str> = Vec::new();
+                if !city.is_empty() {
+                    parts.push(city);
+                }
+                if !region.is_empty() && !region.eq_ignore_ascii_case(city) {
+                    parts.push(region);
+                }
+                if !country.is_empty() {
+                    parts.push(country);
+                }
+                if !parts.is_empty() {
+                    let label = parts.join(", ");
+                    state.cache.set_json(&cache_key, &label, 7 * 86_400).await;
+                    return Some(label);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// Haversine distance in meters between two WGS84 points.
@@ -218,8 +432,16 @@ pub async fn record_agent_location(
              last_lng = $2,
              location_accuracy_m = $3,
              location_source = $4,
-             location_label = CASE WHEN $5 <> '' THEN $5 ELSE location_label END,
-             location_isp = CASE WHEN $6 <> '' THEN $6 ELSE location_isp END,
+             location_label = CASE
+                 WHEN $5 <> '' THEN $5
+                 WHEN location_source = $4 THEN location_label
+                 ELSE ''
+             END,
+             location_isp = CASE
+                 WHEN $6 <> '' THEN $6
+                 WHEN location_source = $4 THEN location_isp
+                 ELSE ''
+             END,
              location_updated_at = $7
          WHERE id = $8",
     )
@@ -271,61 +493,139 @@ pub async fn record_agent_location(
 }
 
 /// Handle device GPS/IP geolocation and Missing Device sighting alerts during agent ingest.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_ingest_location(
     state: &SharedState,
     agent: &AgentRow,
     reported_loc: Option<&DeviceLocation>,
     client_ip: &str,
     connected_via: &str,
+    from_proxy: bool,
+    host_ip: Option<IpAddr>,
     now: i64,
 ) {
-    // 1) If agent reported a direct OS GPS / Wi-Fi Location fix, record it immediately (highest priority)
+    // 1) Fetch current stored location & missing flag first so we enforce strict source priority
+    let meta_row: Option<(
+        Option<f64>,
+        Option<f64>,
+        String,
+        String,
+        String,
+        Option<i64>,
+        bool,
+        Value,
+    )> = sqlx::query_as(
+        "SELECT last_lat, last_lng, location_source, location_label, location_isp, location_updated_at, is_missing, mac_addresses
+         FROM agents WHERE id = $1",
+    )
+    .bind(&agent.id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
+    let Some((mut lat, mut lng, mut loc_src, mut loc_label, loc_isp, mut loc_ts, is_missing, macs)) =
+        meta_row
+    else {
+        return;
+    };
+
+    let is_high_precision = |src: &str| matches!(src, "gps" | "wifi" | "os_location");
+
+    // 2) If agent reported a location fix (OS GPS/Wi-Fi or agent WAN IP fallback), record it respecting priority
     if let Some(loc) = reported_loc {
         let src = if loc.source.trim().is_empty() {
             "gps"
         } else {
             loc.source.trim()
         };
-        let label = loc.label.as_deref().unwrap_or("");
-        let _ = record_agent_location(
-            state,
-            &agent.id,
-            loc.lat,
-            loc.lng,
-            loc.accuracy_m,
-            src,
-            label,
-            client_ip,
-            "",
-            now,
-        )
-        .await;
+        // Never downgrade a fresh (<12h) OS GPS/Wi-Fi fix or manual pin with a lower-accuracy IP report
+        let skip_downgrade = src == "ip"
+            && (loc_src == "manual"
+                || (is_high_precision(&loc_src)
+                    && loc_ts.map(|ts| now - ts < 12 * 3_600_000).unwrap_or(false)));
+
+        if !skip_downgrade {
+            let label = loc.label.as_deref().unwrap_or("").trim();
+            let _ = record_agent_location(
+                state,
+                &agent.id,
+                loc.lat,
+                loc.lng,
+                loc.accuracy_m,
+                src,
+                label,
+                client_ip,
+                "",
+                now,
+            )
+            .await;
+            lat = Some(loc.lat);
+            lng = Some(loc.lng);
+            loc_src = src.to_string();
+            if !label.is_empty() {
+                loc_label = label.to_string();
+            }
+            loc_ts = Some(now);
+
+            // Reverse-geocode GPS/Wi-Fi coordinates in background so the pin shows the real city/country
+            if label.is_empty() && is_high_precision(src) {
+                let st = state.clone();
+                let ag_id = agent.id.clone();
+                let rlat = loc.lat;
+                let rlng = loc.lng;
+                tokio::spawn(async move {
+                    if let Some(resolved) = reverse_geocode(&st, rlat, rlng).await {
+                        let _ = sqlx::query(
+                            "UPDATE agents SET location_label = $1
+                             WHERE id = $2 AND location_source IN ('gps','wifi','os_location')",
+                        )
+                        .bind(&resolved)
+                        .bind(&ag_id)
+                        .execute(&st.db)
+                        .await;
+                        let _ = sqlx::query(
+                            "UPDATE agent_locations SET label = $1
+                             WHERE id = (SELECT id FROM agent_locations WHERE agent_id = $2 ORDER BY ts DESC LIMIT 1)
+                               AND label = ''",
+                        )
+                        .bind(&resolved)
+                        .bind(&ag_id)
+                        .execute(&st.db)
+                        .await;
+                        st.broadcast(json!({ "type": "map_updated", "agent_id": ag_id }));
+                    }
+                });
+            }
+        }
     }
 
-    // 2) Fetch current stored location & missing flag
-    let meta_row: Option<(Option<f64>, Option<f64>, String, String, String, Option<i64>, bool)> =
-        sqlx::query_as(
-            "SELECT last_lat, last_lng, location_source, location_label, location_isp, location_updated_at, is_missing
-             FROM agents WHERE id = $1",
-        )
-        .bind(&agent.id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
+    // 3) Free server-side IP geolocation fallback ONLY when:
+    //    - client_ip is genuinely a public Internet IP (never LAN/private/non-RFC1918 local subnet like 172.10.10.x)
+    //    - device is not manually pinned
+    //    - we do NOT overwrite an existing GPS/Wi-Fi fix unless the device moved to a DIFFERENT public IP & GPS is stale (>2h)
+    let last_recorded_ip: Option<String> = sqlx::query_scalar(
+        "SELECT ip FROM agent_locations WHERE agent_id = $1 ORDER BY ts DESC LIMIT 1",
+    )
+    .bind(&agent.id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
 
-    let Some((lat, lng, loc_src, loc_label, loc_isp, loc_ts, is_missing)) = meta_row else {
-        return;
-    };
+    let ip_changed = last_recorded_ip
+        .as_deref()
+        .map(|prev| !prev.is_empty() && prev != client_ip)
+        .unwrap_or(false);
 
-    // 3) Free IP geolocation fallback in background if connecting from a public IP and no fresh (<1h) GPS fix
-    let has_fresh_gps = (loc_src == "gps" || loc_src == "wifi" || loc_src == "os_location")
-        && loc_ts.map(|ts| now - ts < 3_600_000).unwrap_or(false);
+    let protected_by_gps = is_high_precision(&loc_src)
+        && (!ip_changed || loc_ts.map(|ts| now - ts < 2 * 3_600_000).unwrap_or(false));
+
     let needs_ip_geo = reported_loc.is_none()
-        && is_public_ip(client_ip)
-        && !has_fresh_gps
         && loc_src != "manual"
-        && (lat.is_none() || loc_ts.map(|ts| now - ts > 1_800_000).unwrap_or(true));
+        && !protected_by_gps
+        && (lat.is_none() || ip_changed || loc_ts.map(|ts| now - ts > 1_800_000).unwrap_or(true))
+        && is_geolocatable_public_ip(state, client_ip, from_proxy, host_ip, connected_via, Some(&macs)).await;
 
     if needs_ip_geo {
         let st = state.clone();
@@ -535,19 +835,30 @@ pub async fn set_device_location(
 pub async fn locate_device_ip(
     State(state): State<SharedState>,
     Extension(claims): Extension<Claims>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
     require_operator(&claims)?;
-    let row: Option<(String,)> = sqlx::query_as("SELECT last_ip FROM agents WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await?;
-    let Some((ip,)) = row else {
+    let row: Option<(String, String, Value)> =
+        sqlx::query_as("SELECT last_ip, connected_via, mac_addresses FROM agents WHERE id = $1")
+            .bind(&id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((ip, connected_via, macs)) = row else {
         return Err(AppError::NotFound("device not found".into()));
     };
-    if !is_public_ip(&ip) {
+    let host_ip = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_url_ip);
+    let from_proxy = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("cf-connecting-ip");
+    if !is_geolocatable_public_ip(&state, &ip, from_proxy, host_ip, &connected_via, Some(&macs))
+        .await
+    {
         return Err(AppError::bad(format!(
-            "Device IP ({}) is a local/private LAN IP. Connect the agent over your public HTTPS domain (or use GPS / Set Pin) to geolocate it.",
+            "Device IP ({}) is a local LAN IP (not a public Internet IP). Use OS GPS/Wi-Fi location, Set Pin, or connect the agent via your public HTTPS domain.",
             if ip.is_empty() { "unknown" } else { &ip }
         )));
     }

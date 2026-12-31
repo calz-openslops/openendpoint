@@ -55,8 +55,8 @@ const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize))
 const rangeFrom = computed(() => (rangeHours.value > 0 ? Date.now() - rangeHours.value * 3_600_000 : undefined))
 const totalInRange = computed(() => Object.values(counts.value).reduce((a, b) => a + b, 0))
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const q = new URLSearchParams({ page: String(page.value), page_size: String(pageSize) })
     if (severity.value) q.set('severity', severity.value)
@@ -76,7 +76,7 @@ async function load() {
     counts.value = data.counts || {}
     threatCounts.value = data.threat_counts || {}
   } catch (e: any) {
-    toast(e?.message || 'Failed to load logs', 'error')
+    if (!quiet) toast(e?.message || 'Failed to load logs', 'error')
   } finally {
     loading.value = false
   }
@@ -192,7 +192,7 @@ watch(
 
 function scheduleReload() {
   window.clearTimeout(searchTimer)
-  searchTimer = window.setTimeout(() => load(), 1500)
+  searchTimer = window.setTimeout(() => load(true), 1500)
 }
 
 onMounted(() => {
@@ -219,7 +219,7 @@ onBeforeUnmount(() => {
         <div class="range-pills">
           <button v-for="r in [{ h: 24, l: '24H' }, { h: 168, l: '7D' }, { h: 720, l: '30D' }, { h: 0, l: 'All' }]" :key="r.h" class="range-pill" :class="{ active: rangeHours === r.h }" @click="setRange(r.h)">{{ r.l }}</button>
         </div>
-        <button class="btn" @click="load"><Icon name="refresh" :size="15" /> Refresh</button>
+        <button class="btn" @click="load(true)"><Icon name="refresh" :size="15" /> Refresh</button>
       </div>
     </div>
 

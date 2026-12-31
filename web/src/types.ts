@@ -1,4 +1,4 @@
-export interface SessionUser { username: string; role: string; id?: string }
+export interface SessionUser { username: string; role: string; id?: string; totp_enabled?: boolean }
 
 export interface User {
   id: string
@@ -7,6 +7,7 @@ export interface User {
   created_at: number
   last_login: number | null
   disabled: boolean
+  totp_enabled?: boolean
 }
 
 export interface MacEntry {
@@ -20,6 +21,26 @@ export interface StorageDrive {
   kind?: string
   size_bytes?: number
   interface?: string
+}
+
+export interface StorageDriveTelemetry {
+  id: string
+  model: string
+  kind: string
+  interface: string
+  mounts: string[]
+  total_bytes: number
+  used_bytes: number | null
+  volume_total_bytes: number | null
+  usage_pct: number | null
+  temp_c: number | null
+  lifespan_pct: number | null
+  health_status: string
+  power_on_hours: number | null
+  io_errors: number | null
+  read_bps: number | null
+  write_bps: number | null
+  busy_pct: number | null
 }
 
 export interface MonitorInfo {
@@ -154,6 +175,7 @@ export interface Agent {
   gpu_model?: string
   ram_detail?: string
   storage_drives?: StorageDrive[]
+  storage_health?: StorageDriveTelemetry[]
   monitors?: MonitorInfo[]
   inventory_synced_at?: number | null
   custom_fields?: Record<string, string>
@@ -161,6 +183,10 @@ export interface Agent {
   connected_via?: string
   hardware_id?: string
   serial_number?: string
+  network_isolated?: boolean
+  isolated_at?: number | null
+  isolated_by?: string
+  isolated_reason?: string
   online: boolean
   cpu_pct: number | null
   mem_pct: number | null

@@ -354,7 +354,15 @@ onMounted(() => {
 
   load(false)
   offLive = onLive((event) => {
-    if (['map_updated', 'agent_seen', 'agent_enrolled', 'agent_deleted'].includes(event.type)) {
+    if (event.type === 'agent_seen' && event.agent_id) {
+      const target = devices.value.find((d) => d.id === event.agent_id)
+      if (target) {
+        target.online = !target.disabled
+        target.last_seen = Date.now()
+        return
+      }
+    }
+    if (['map_updated', 'agent_enrolled', 'agent_deleted'].includes(event.type)) {
       clearTimeout(refreshTimer)
       refreshTimer = window.setTimeout(() => load(true), 1500)
     }

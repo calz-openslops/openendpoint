@@ -77,6 +77,50 @@ pub fn create_token(
     .map_err(|e| AppError::Internal(e.to_string()))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TwoFaChallengeClaims {
+    pub sub: String,
+    pub username: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// Issue a short-lived (5 minute) challenge token signed with a distinct derived secret
+/// so it can ONLY be redeemed at `/api/auth/login/2fa` and never used as a session JWT.
+pub fn create_2fa_challenge(
+    secret: &str,
+    user_id: &str,
+    username: &str,
+) -> Result<String, AppError> {
+    let now = chrono::Utc::now().timestamp();
+    let claims = TwoFaChallengeClaims {
+        sub: user_id.to_string(),
+        username: username.to_string(),
+        iat: now,
+        exp: now + 300,
+    };
+    let derived = format!("{secret}:2fa-challenge");
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(derived.as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+pub fn verify_2fa_challenge(secret: &str, token: &str) -> Result<TwoFaChallengeClaims, AppError> {
+    let derived = format!("{secret}:2fa-challenge");
+    let mut validation = Validation::default();
+    validation.validate_exp = true;
+    decode::<TwoFaChallengeClaims>(
+        token,
+        &DecodingKey::from_secret(derived.as_bytes()),
+        &validation,
+    )
+    .map(|d| d.claims)
+    .map_err(|_| AppError::Unauthorized("2FA challenge expired — please sign in again".into()))
+}
+
 pub fn verify_token(secret: &str, token: &str) -> Result<Claims, AppError> {
     let mut validation = Validation::default();
     validation.validate_exp = true;

@@ -5,9 +5,9 @@ import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { onLive } from '../live'
 import { fmtBytes, fmtPct, fmtTemp, fmtW, initials, relative } from '../utils'
-import type { Agent } from '../types'
+import type { Agent, StorageDriveTelemetry } from '../types'
 
-type SortKey = 'name' | 'cpu_pct' | 'mem_pct' | 'gpu_pct' | 'system_power_w' | 'battery_health_pct' | 'online'
+type SortKey = 'name' | 'cpu_pct' | 'mem_pct' | 'gpu_pct' | 'disk_pct' | 'system_power_w' | 'battery_health_pct' | 'online'
 
 const route = useRoute()
 const router = useRouter()
@@ -108,6 +108,28 @@ function hasBattery(a: Agent) {
   return a.battery_health_pct != null || a.battery_pct != null
 }
 
+function internalStorageSummary(a: Agent) {
+  const drives = (a.storage_health || []).filter((d) => {
+    const iface = (d.interface || '').toLowerCase()
+    return !iface.includes('usb') && !iface.includes('removable')
+  })
+  const fallbackCount = (a.storage_drives || []).filter((d) => {
+    const iface = (d.interface || '').toLowerCase()
+    return !iface.includes('usb') && !iface.includes('removable')
+  }).length
+  const count = drives.length || fallbackCount
+  const temps = drives.map((d) => d.temp_c).filter((v): v is number => typeof v === 'number')
+  const lives = drives.map((d) => d.lifespan_pct).filter((v): v is number => typeof v === 'number')
+  const maxTemp = temps.length ? Math.max(...temps) : null
+  const minLife = lives.length ? Math.min(...lives) : null
+  const unhealthy = drives.some((d) => ['unhealthy', 'critical', 'failed'].includes((d.health_status || '').toLowerCase()))
+  const pct = a.disk_pct
+  let tone = pctTone(pct)
+  if (unhealthy || (maxTemp != null && maxTemp >= 70) || (minLife != null && minLife <= 15)) tone = 'crit'
+  else if ((maxTemp != null && maxTemp >= 55) || (minLife != null && minLife <= 30)) tone = tone || 'warn'
+  return { count, pct, maxTemp, minLife, tone }
+}
+
 function patchLiveMetric(event: any) {
   const idx = agents.value.findIndex((a) => a.id === event.agent_id)
   if (idx === -1) {
@@ -118,6 +140,12 @@ function patchLiveMetric(event: any) {
   const memUsed = typeof event.mem_used === 'number' ? event.mem_used : cur.mem_used
   const memTotal = typeof event.mem_total === 'number' ? event.mem_total : cur.mem_total
   const memPct = memUsed != null && memTotal && memTotal > 0 ? (memUsed / memTotal) * 100 : cur.mem_pct
+  const diskUsed = typeof event.disk_used === 'number' ? event.disk_used : cur.disk_used
+  const diskTotal = typeof event.disk_total === 'number' ? event.disk_total : cur.disk_total
+  const diskPct = diskUsed != null && diskTotal && diskTotal > 0 ? (diskUsed / diskTotal) * 100 : cur.disk_pct
+  const storageHealth = Array.isArray(event.extra?.storage_drives)
+    ? (event.extra.storage_drives as StorageDriveTelemetry[])
+    : cur.storage_health
   agents.value[idx] = {
     ...cur,
     online: !cur.disabled,
@@ -132,6 +160,10 @@ function patchLiveMetric(event: any) {
     system_power_w: typeof event.system_power_w === 'number' ? event.system_power_w : cur.system_power_w,
     cpu_power_w: typeof event.cpu_power_w === 'number' ? event.cpu_power_w : cur.cpu_power_w,
     gpu_power_w: typeof event.gpu_power_w === 'number' ? event.gpu_power_w : cur.gpu_power_w,
+    disk_used: diskUsed,
+    disk_total: diskTotal,
+    disk_pct: diskPct,
+    storage_health: storageHealth,
     battery_pct: typeof event.battery_pct === 'number' ? event.battery_pct : cur.battery_pct,
     battery_health_pct: typeof event.battery_health_pct === 'number' ? event.battery_health_pct : cur.battery_health_pct,
     battery_cycles: typeof event.battery_cycles === 'number' ? event.battery_cycles : cur.battery_cycles,
@@ -155,7 +187,15 @@ onMounted(async () => {
   liveOff = onLive((event) => {
     if (event.type === 'metrics' && event.agent_id) {
       patchLiveMetric(event)
-    } else if (['agent_seen', 'agent_enrolled', 'agent_updated', 'agent_deleted'].includes(event.type)) {
+    } else if (event.type === 'agent_seen' && event.agent_id) {
+      const target = agents.value.find((a) => a.id === event.agent_id)
+      if (target) {
+        target.online = !target.disabled
+        target.last_seen = Date.now()
+      } else {
+        scheduleSync()
+      }
+    } else if (['agent_enrolled', 'agent_updated', 'agent_deleted'].includes(event.type)) {
       scheduleSync()
     }
   })
@@ -220,6 +260,7 @@ onBeforeUnmount(() => {
               <th class="sortable" @click="toggleSort('cpu_pct')">CPU{{ sortMark('cpu_pct') }}</th>
               <th class="sortable" @click="toggleSort('mem_pct')">RAM{{ sortMark('mem_pct') }}</th>
               <th class="sortable" @click="toggleSort('gpu_pct')">GPU{{ sortMark('gpu_pct') }}</th>
+              <th class="sortable" @click="toggleSort('disk_pct')">Storage{{ sortMark('disk_pct') }}</th>
               <th class="sortable num" @click="toggleSort('system_power_w')">Power{{ sortMark('system_power_w') }}</th>
               <th class="sortable" @click="toggleSort('battery_health_pct')">Battery Lifespan{{ sortMark('battery_health_pct') }}</th>
               <th class="sortable" @click="toggleSort('online')">Status{{ sortMark('online') }}</th>
@@ -227,15 +268,15 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-if="loading">
-              <td colspan="7"><div class="empty"><span class="spinner"></span> Loading live computers…</div></td>
+              <td colspan="8"><div class="empty"><span class="spinner"></span> Loading live computers…</div></td>
             </tr>
             <tr v-else-if="!agents.length">
-              <td colspan="7">
+              <td colspan="8">
                 <div class="empty">
                   <Icon name="servers" />
                   <div style="font-size: 15px; color: var(--text); font-weight: 600">No computers enrolled yet</div>
                   <p style="max-width: 420px; margin: 8px auto 16px">
-                    Enroll your organization’s endpoints to monitor live CPU, RAM, GPU, power draw and laptop battery lifespan here.
+                    Enroll your organization’s endpoints to monitor live CPU, RAM, GPU, internal storage, power draw and laptop battery lifespan here.
                   </p>
                   <RouterLink to="/endpoints" class="btn btn-primary">
                     <Icon name="plus" :size="15" /> Deploy an endpoint
@@ -244,7 +285,7 @@ onBeforeUnmount(() => {
               </td>
             </tr>
             <tr v-else-if="!filtered.length">
-              <td colspan="7"><div class="empty">No computers match your filter.</div></td>
+              <td colspan="8"><div class="empty">No computers match your filter.</div></td>
             </tr>
             <tr
               v-for="a in filtered"
@@ -297,6 +338,26 @@ onBeforeUnmount(() => {
                   </div>
                   <div class="meter-bar" :class="pctTone(a.gpu_pct)">
                     <i :style="{ width: Math.min(100, Math.max(0, a.gpu_pct || 0)) + '%' }"></i>
+                  </div>
+                </div>
+                <span v-else class="faint">—</span>
+              </td>
+
+              <!-- Storage (Internal Motherboard Drives) -->
+              <td>
+                <div v-if="internalStorageSummary(a).pct != null || internalStorageSummary(a).count > 0" class="meter-cell">
+                  <div class="meter-top">
+                    <span class="mono" style="font-weight: 700">{{ fmtPct(internalStorageSummary(a).pct, 0) }}</span>
+                    <span class="faint mono" style="font-size: 11px">
+                      <template v-if="internalStorageSummary(a).maxTemp != null">{{ fmtTemp(internalStorageSummary(a).maxTemp) }}</template>
+                      <template v-if="internalStorageSummary(a).minLife != null"> · {{ internalStorageSummary(a).minLife?.toFixed(0) }}% life</template>
+                      <template v-if="internalStorageSummary(a).maxTemp == null && internalStorageSummary(a).minLife == null && internalStorageSummary(a).count > 0">
+                        {{ internalStorageSummary(a).count }} {{ internalStorageSummary(a).count === 1 ? 'drive' : 'drives' }}
+                      </template>
+                    </span>
+                  </div>
+                  <div class="meter-bar" :class="internalStorageSummary(a).tone">
+                    <i :style="{ width: Math.min(100, Math.max(0, internalStorageSummary(a).pct || 0)) + '%' }"></i>
                   </div>
                 </div>
                 <span v-else class="faint">—</span>

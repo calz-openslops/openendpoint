@@ -4,6 +4,7 @@ mod cache;
 mod error;
 mod routes;
 mod state;
+mod totp;
 
 use crate::routes::auth::{hash_password, verify_password};
 use crate::state::{get_setting, set_setting, SharedState};
@@ -92,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
             get(routes::auth::setup_status).post(routes::auth::setup),
         )
         .route("/auth/login", post(routes::auth::login))
+        .route("/auth/login/2fa", post(routes::auth::login_2fa))
         .route("/agent/enroll", post(routes::agent_api::enroll))
         .route("/agent/ingest", post(routes::agent_api::ingest))
         .route("/agent/config", get(routes::agent_api::agent_get_config))
@@ -121,6 +123,13 @@ async fn main() -> anyhow::Result<()> {
     let protected = Router::new()
         .route("/me", get(routes::auth::me))
         .route("/auth/password", post(routes::auth::change_password))
+        .route("/auth/2fa/setup", post(routes::auth::setup_2fa))
+        .route("/auth/2fa/verify", post(routes::auth::verify_2fa_setup))
+        .route("/auth/2fa/disable", post(routes::auth::disable_2fa))
+        .route(
+            "/auth/2fa/recovery/regenerate",
+            post(routes::auth::regenerate_recovery_codes),
+        )
         .route(
             "/users",
             get(routes::users::list_users).post(routes::users::create_user),
@@ -128,6 +137,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/users/{id}",
             axum::routing::patch(routes::users::update_user).delete(routes::users::delete_user),
+        )
+        .route(
+            "/users/{id}/reset-2fa",
+            post(routes::users::reset_user_2fa),
         )
         .route("/dashboard", get(routes::telemetry::dashboard))
         .route("/agents", get(routes::agents::list_agents))
@@ -277,6 +290,8 @@ async fn main() -> anyhow::Result<()> {
             "/remote/actions",
             get(routes::remote::list_actions).post(routes::remote::create_action),
         )
+        .route("/remote/isolate", post(routes::remote::isolate_agent))
+        .route("/remote/unisolate", post(routes::remote::unisolate_agent))
         .route(
             "/remote/emergency",
             get(routes::remote::list_emergencies).post(routes::remote::trigger_emergency),
@@ -336,7 +351,7 @@ async fn main() -> anyhow::Result<()> {
     let mut app = Router::new()
         .nest("/api", api)
         .merge(routes::downloads::router(state.clone()))
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(260 * 1024 * 1024))
         .layer(CompressionLayer::new())
         .layer(cors)
         .layer(TraceLayer::new_for_http());

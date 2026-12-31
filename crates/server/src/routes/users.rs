@@ -35,7 +35,7 @@ pub async fn list_users(
 ) -> ApiResult<Value> {
     require_admin(&claims)?;
     let rows = sqlx::query(
-        "SELECT id, username, role, created_at, last_login, disabled
+        "SELECT id, username, role, created_at, last_login, disabled, totp_enabled
          FROM users ORDER BY LOWER(username)",
     )
     .fetch_all(&state.db)
@@ -51,6 +51,7 @@ pub async fn list_users(
                 "created_at": r.get::<i64, _>("created_at"),
                 "last_login": r.get::<Option<i64>, _>("last_login"),
                 "disabled": r.get::<bool, _>("disabled"),
+                "totp_enabled": r.get::<bool, _>("totp_enabled"),
             })
         })
         .collect();
@@ -227,6 +228,37 @@ pub async fn delete_user(
         .await?;
     state.cache.del(&format!("oe:user:{id}")).await;
     audit(&state, &claims.username, "user.delete", &username).await;
+    state.broadcast(json!({"type": "users_changed"}));
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Admin emergency recovery: reset a user's 2FA if they lost their authenticator device.
+pub async fn reset_user_2fa(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+    let row: Option<(String,)> = sqlx::query_as("SELECT username FROM users WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((username,)) = row else {
+        return Err(AppError::NotFound("user not found".into()));
+    };
+    sqlx::query(
+        "UPDATE users
+         SET totp_enabled = FALSE,
+             totp_secret = '',
+             totp_pending_secret = '',
+             totp_recovery_hashes = '[]'::jsonb,
+             totp_enabled_at = NULL
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
+    audit(&state, &claims.username, "user.reset_2fa", &username).await;
     state.broadcast(json!({"type": "users_changed"}));
     Ok(Json(json!({"ok": true})))
 }

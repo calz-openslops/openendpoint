@@ -17,6 +17,12 @@ const error = ref('')
 const setupRequired = ref(false)
 const siteName = ref('openendpoint')
 
+// Optional 2FA step state (Google Authenticator / recovery code)
+const twoFaStep = ref(false)
+const challengeToken = ref('')
+const twoFaCode = ref('')
+const useRecovery = ref(false)
+
 onMounted(async () => {
   try {
     const health = await api<{ setup_required: boolean; site_name: string }>('/health')
@@ -36,11 +42,35 @@ async function submit() {
   }
   loading.value = true
   try {
-    const res = await api<{ id: string; token: string; username: string; role: string }>('/auth/login', {
+    const res = await api<{
+      requires_2fa?: boolean
+      challenge_token?: string
+      id?: string
+      token?: string
+      username?: string
+      role?: string
+      totp_enabled?: boolean
+    }>('/auth/login', {
       method: 'POST',
       body: { username: username.value.trim(), password: password.value },
     })
-    setSession(res.token, { id: res.id, username: res.username, role: res.role })
+    if (res.requires_2fa && res.challenge_token) {
+      challengeToken.value = res.challenge_token
+      twoFaCode.value = ''
+      useRecovery.value = false
+      twoFaStep.value = true
+      return
+    }
+    if (!res.token || !res.id || !res.username || !res.role) {
+      error.value = 'Unexpected authentication response.'
+      return
+    }
+    setSession(res.token, {
+      id: res.id,
+      username: res.username,
+      role: res.role,
+      totp_enabled: Boolean(res.totp_enabled),
+    })
     startLive()
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
     router.push(redirect)
@@ -49,6 +79,50 @@ async function submit() {
   } finally {
     loading.value = false
   }
+}
+
+async function submit2Fa() {
+  error.value = ''
+  const code = twoFaCode.value.trim()
+  if (!code) {
+    error.value = useRecovery.value
+      ? 'Enter one of your backup recovery codes.'
+      : 'Enter the 6-digit code from Google Authenticator.'
+    return
+  }
+  loading.value = true
+  try {
+    const res = await api<{
+      id: string
+      token: string
+      username: string
+      role: string
+      totp_enabled?: boolean
+    }>('/auth/login/2fa', {
+      method: 'POST',
+      body: { challenge_token: challengeToken.value, code },
+    })
+    setSession(res.token, {
+      id: res.id,
+      username: res.username,
+      role: res.role,
+      totp_enabled: Boolean(res.totp_enabled),
+    })
+    startLive()
+    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
+    router.push(redirect)
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.message : 'Verification failed.'
+  } finally {
+    loading.value = false
+  }
+}
+
+function cancel2Fa() {
+  twoFaStep.value = false
+  challengeToken.value = ''
+  twoFaCode.value = ''
+  error.value = ''
 }
 </script>
 
@@ -99,10 +173,15 @@ async function submit() {
             <div class="brand-sub">endpoint cybersecurity</div>
           </div>
         </div>
-        <h2 class="auth-title">Welcome back</h2>
-        <p class="auth-sub">Sign in to the {{ siteName }} control plane.</p>
+        <h2 class="auth-title">{{ twoFaStep ? 'Two-Factor Verification' : 'Welcome back' }}</h2>
+        <p class="auth-sub">
+          <template v-if="twoFaStep">
+            {{ useRecovery ? `Enter a one-time recovery code for ${username}.` : `Open Google Authenticator and enter the 6-digit code for ${username}.` }}
+          </template>
+          <template v-else>Sign in to the {{ siteName }} control plane.</template>
+        </p>
 
-        <form class="auth-form" @submit.prevent="submit">
+        <form v-if="!twoFaStep" class="auth-form" @submit.prevent="submit">
           <div v-if="error" class="auth-error">{{ error }}</div>
           <div class="field">
             <label class="label" for="username">Username</label>
@@ -124,6 +203,34 @@ async function submit() {
             <Icon v-else name="lock" :size="16" />
             {{ loading ? 'Authenticating…' : 'Sign in' }}
           </button>
+        </form>
+
+        <form v-else class="auth-form" @submit.prevent="submit2Fa">
+          <div v-if="error" class="auth-error">{{ error }}</div>
+          <div class="field">
+            <label class="label" for="totp-code">{{ useRecovery ? 'Recovery code' : '6-digit Authenticator code' }}</label>
+            <input
+              id="totp-code"
+              v-model="twoFaCode"
+              class="input mono"
+              :inputmode="useRecovery ? 'text' : 'numeric'"
+              autocomplete="one-time-code"
+              :placeholder="useRecovery ? 'XXXX-XXXX' : '123456'"
+              style="font-size: 18px; letter-spacing: 0.16em; text-align: center"
+              autofocus
+            />
+          </div>
+          <button class="btn btn-primary" type="submit" :disabled="loading" style="margin-top: 4px">
+            <span v-if="loading" class="spinner"></span>
+            <Icon v-else name="shield" :size="16" />
+            {{ loading ? 'Verifying…' : 'Verify & Sign in' }}
+          </button>
+          <div class="between" style="margin-top: 6px; font-size: 12px">
+            <button type="button" class="btn btn-sm" @click="cancel2Fa">← Back</button>
+            <button type="button" class="btn btn-sm" @click="useRecovery = !useRecovery; twoFaCode = ''; error = ''">
+              {{ useRecovery ? 'Use 6-digit app code' : 'Use backup recovery code' }}
+            </button>
+          </div>
         </form>
 
         <p v-if="setupRequired" class="auth-note">
