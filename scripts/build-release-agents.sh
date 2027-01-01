@@ -19,8 +19,8 @@ docker run --rm \
   rust:1-alpine \
   sh -c 'apk add --no-cache musl-dev >/dev/null && CARGO_TARGET_DIR=/tmp/target-musl cargo build --release -p openendpoint-agent && cp /tmp/target-musl/release/openendpoint-agent /src/agents-dist/openendpoint-agent-linux-x86_64 && chown "$HOST_UID:$HOST_GID" /src/agents-dist/openendpoint-agent-linux-x86_64'
 
-# 2) Windows x86_64 agent + Windows Setup installer via rust:1-bookworm + mingw-w64
-echo "→ [2/4] Building Windows x86_64 agent & OpenEndpoint-Agent-Setup.exe..."
+# 2) Windows x86_64 agent + Windows Setup.exe + Windows Enterprise Setup.msi via rust:1-bookworm + mingw-w64 + wixl
+echo "→ [2/4] Building Windows x86_64 agent, OpenEndpoint-Agent-Setup.exe & OpenEndpoint-Agent-Setup.msi..."
 docker run --rm \
   -v "$ROOT:/src" \
   -w /src \
@@ -29,7 +29,7 @@ docker run --rm \
   rust:1-bookworm \
   bash -c '
     set -euo pipefail
-    apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 >/dev/null
+    apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 wixl >/dev/null
     rustup target add x86_64-pc-windows-gnu >/dev/null 2>&1 || true
     export CARGO_TARGET_DIR=/tmp/target-win
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
@@ -38,7 +38,16 @@ docker run --rm \
     OPENENDPOINT_AGENT_EXE=/src/agents-dist/openendpoint-agent-windows-x86_64.exe \
       cargo build --release -p openendpoint-installer --target x86_64-pc-windows-gnu
     cp -f /tmp/target-win/x86_64-pc-windows-gnu/release/openendpoint-installer.exe /src/agents-dist/OpenEndpoint-Agent-Setup.exe
-    chown "$HOST_UID:$HOST_GID" /src/agents-dist/openendpoint-agent-windows-x86_64.exe /src/agents-dist/OpenEndpoint-Agent-Setup.exe
+    wixl -a x64 \
+      -D Version="$OPENENDPOINT_AGENT_VERSION" \
+      -D AgentExe="agents-dist/openendpoint-agent-windows-x86_64.exe" \
+      -D IconPath="assets/icons/openendpoint.ico" \
+      -o agents-dist/OpenEndpoint-Agent-Setup.msi \
+      packaging/openendpoint-agent.wxs
+    chown "$HOST_UID:$HOST_GID" \
+      /src/agents-dist/openendpoint-agent-windows-x86_64.exe \
+      /src/agents-dist/OpenEndpoint-Agent-Setup.exe \
+      /src/agents-dist/OpenEndpoint-Agent-Setup.msi
   '
 
 # 3) Debian package + universal Linux tarball

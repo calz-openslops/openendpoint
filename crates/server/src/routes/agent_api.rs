@@ -523,6 +523,21 @@ pub async fn ingest(
             .await;
     }
 
+    // Persist latest per-GPU telemetry (GPU 0 integrated Intel/AMD + discrete GPUs)
+    if let Some(gpus) = body
+        .metrics
+        .as_ref()
+        .and_then(|m| m.extra.as_ref())
+        .and_then(|e| e.get("gpus"))
+        .filter(|v| v.is_array())
+    {
+        let _ = sqlx::query("UPDATE agents SET gpu_telemetry = $1 WHERE id = $2")
+            .bind(gpus)
+            .bind(&agent.id)
+            .execute(&state.db)
+            .await;
+    }
+
     // Backfill gpu_model from metric telemetry extra.gpu_name so existing v0.4.0 agents populate GPU automatically
     if let Some(gpu_name) = body
         .metrics

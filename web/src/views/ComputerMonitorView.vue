@@ -32,11 +32,11 @@ import {
   fmtDateTime,
   fmtNumber,
 } from '../utils'
-import type { Agent, AgentMetricsStats, MetricPoint, MetricStat, PowerReport, StorageDriveTelemetry } from '../types'
+import type { Agent, AgentMetricsStats, GpuDeviceTelemetry, MetricPoint, MetricStat, PowerReport, StorageDriveTelemetry } from '../types'
 
 type TimePreset = 'live' | '1h' | '3h' | '8h' | '24h' | '1w' | '1m' | 'custom'
 type ChartKind = 'area' | 'line' | 'bar' | 'step' | 'gauge'
-type MetricPanelKey = 'cpu' | 'ram' | 'gpu' | 'power' | 'thermal' | 'battery' | 'storage'
+type MetricPanelKey = 'cpu' | 'ram' | 'gpu' | 'power' | 'thermal' | 'battery' | 'storage' | 'fps'
 
 const TIME_PRESETS: Array<{ key: TimePreset; label: string; hours?: number }> = [
   { key: 'live', label: 'Live' },
@@ -68,6 +68,7 @@ function loadChartPrefs(): Record<MetricPanelKey, ChartKind> {
     thermal: 'line',
     battery: 'step',
     storage: 'area',
+    fps: 'line',
   }
   try {
     const raw = localStorage.getItem(CHART_PREF_KEY)
@@ -98,6 +99,7 @@ const loading = ref(true)
 const refreshing = ref(false)
 const exporting = ref(false)
 const error = ref('')
+const fpsProcess = ref<string | null>(null)
 const updatedAt = ref(0)
 
 const preset = ref<TimePreset>('live')
@@ -249,11 +251,16 @@ function handleLiveMetric(event: any) {
       disk_read_bps: typeof event.disk_read_bps === 'number' ? event.disk_read_bps : null,
       disk_write_bps: typeof event.disk_write_bps === 'number' ? event.disk_write_bps : null,
       disk_pct: null,
-      fps_avg: null,
-      fps_max: null,
-      fps_low1: null,
+      fps_avg: typeof event.fps_avg === 'number' ? event.fps_avg : null,
+      fps_max: typeof event.fps_max === 'number' ? event.fps_max : null,
+      fps_low1: typeof event.fps_low1 === 'number' ? event.fps_low1 : null,
       battery_pct: typeof event.battery_pct === 'number' ? event.battery_pct : null,
       battery_health_pct: typeof event.battery_health_pct === 'number' ? event.battery_health_pct : null,
+    }
+    if (typeof event.extra?.fps_process === 'string' && event.extra.fps_process.trim()) {
+      fpsProcess.value = event.extra.fps_process.trim()
+    } else if (pt.fps_avg == null) {
+      fpsProcess.value = null
     }
     const cutoff = Date.now() - 15 * 60_000
     points.value = [...points.value.filter((p) => p.ts >= cutoff), pt]
@@ -261,6 +268,9 @@ function handleLiveMetric(event: any) {
       const nextDrives = Array.isArray(event.extra?.storage_drives)
         ? (event.extra.storage_drives as StorageDriveTelemetry[])
         : agent.value.storage_health
+      const nextGpus = Array.isArray(event.extra?.gpus)
+        ? (event.extra.gpus as GpuDeviceTelemetry[])
+        : agent.value.gpu_telemetry
       const diskUsed = typeof event.disk_used === 'number' ? event.disk_used : agent.value.disk_used
       const diskTotal = typeof event.disk_total === 'number' ? event.disk_total : agent.value.disk_total
       const diskPct = diskUsed != null && diskTotal && diskTotal > 0 ? (diskUsed / diskTotal) * 100 : agent.value.disk_pct
@@ -274,10 +284,13 @@ function handleLiveMetric(event: any) {
         cpu_temp_c: pt.cpu_temp_c ?? agent.value.cpu_temp_c,
         gpu_temp_c: pt.gpu_temp_c ?? agent.value.gpu_temp_c,
         system_power_w: pt.system_power_w ?? agent.value.system_power_w,
+        fps_avg: pt.fps_avg,
+        fps_low1: pt.fps_low1,
         disk_used: diskUsed,
         disk_total: diskTotal,
         disk_pct: diskPct,
         storage_health: nextDrives,
+        gpu_telemetry: nextGpus,
         battery_pct: pt.battery_pct ?? agent.value.battery_pct,
         battery_health_pct: pt.battery_health_pct ?? agent.value.battery_health_pct,
       }
@@ -323,6 +336,13 @@ const gpuTempStat = computed(() => fallbackStat(points.value.map((p) => p.gpu_te
 const batteryStat = computed(() => fallbackStat(points.value.map((p) => p.battery_pct), stats.value?.battery_pct))
 const diskReadStat = computed(() => fallbackStat(points.value.map((p) => p.disk_read_bps)))
 const diskWriteStat = computed(() => fallbackStat(points.value.map((p) => p.disk_write_bps)))
+const fpsAvgStat = computed(() => fallbackStat(points.value.map((p) => p.fps_avg)))
+const fpsLow1Stat = computed(() => fallbackStat(points.value.map((p) => p.fps_low1)))
+const fpsMaxStat = computed(() => fallbackStat(points.value.map((p) => p.fps_max)))
+const hasFps = computed(() => points.value.some((p) => p.fps_avg != null) || agent.value?.fps_avg != null)
+function fmtFps(v: number | null | undefined) {
+  return v == null || !Number.isFinite(v) ? '—' : `${v.toFixed(0)} fps`
+}
 
 function isExternalBus(iface?: string) {
   const s = (iface || '').toLowerCase()
@@ -333,6 +353,41 @@ const storageHealthDrives = computed<StorageDriveTelemetry[]>(() => {
   const list = agent.value?.storage_health
   if (!Array.isArray(list)) return []
   return list.filter((d) => !isExternalBus(d.interface))
+})
+
+const gpuDevices = computed<GpuDeviceTelemetry[]>(() => {
+  const list = agent.value?.gpu_telemetry
+  if (Array.isArray(list) && list.length) return list
+  if (agent.value?.gpu_model) {
+    return [
+      {
+        index: 0,
+        name: agent.value.gpu_model,
+        kind: /intel.*(uhd|hd|iris)|radeon\(tm\) graphics/i.test(agent.value.gpu_model) ? 'Integrated' : 'GPU',
+        vendor: '',
+        pct: latest.value?.gpu_pct ?? agent.value.gpu_pct ?? null,
+        temp_c: latest.value?.gpu_temp_c ?? agent.value.gpu_temp_c ?? null,
+        power_w: latest.value?.gpu_power_w ?? agent.value.gpu_power_w ?? null,
+        vram_used_bytes: null,
+        vram_total_bytes: null,
+      },
+    ]
+  }
+  return []
+})
+
+const gpuSubtitle = computed(() => {
+  const gpus = gpuDevices.value
+  const tempVal = latest.value?.gpu_temp_c ?? agent.value?.gpu_temp_c
+  const tempPart = tempVal != null ? ` · Temp ${fmtTemp(tempVal)}` : ''
+  if (gpus.length === 1) {
+    const g = gpus[0]
+    return `GPU ${g.index}: ${g.name}${g.kind ? ` (${g.kind})` : ''}${tempPart}`
+  }
+  if (gpus.length > 1) {
+    return `${gpus.length} GPUs (${gpus.map((g) => `GPU ${g.index} ${g.kind || g.vendor}`).join(' + ')})${tempPart}`
+  }
+  return `Graphics load${tempPart}`
 })
 
 const fallbackInternalDrives = computed(() => {
@@ -587,6 +642,24 @@ const storageIoOption = computed(() => {
   })
 })
 
+const fpsOption = computed(() => {
+  const c = getPalette()
+  const peakFps = Math.max(fpsMaxStat.value.peak || 0, fpsAvgStat.value.peak || 0, 120)
+  return buildChartOption(chartTypes.fps, {
+    unit: 'fps',
+    yFormat: (v) => `${v.toFixed(0)}`,
+    tooltipFormat: (v) => `${v.toFixed(1)} fps`,
+    gaugeLabel: 'Live FPS',
+    gaugeValue: latest.value?.fps_avg ?? agent.value?.fps_avg ?? 0,
+    gaugeMax: Math.ceil(peakFps / 30) * 30,
+    gaugeColor: c.good,
+    series: [
+      { name: 'Avg FPS', color: c.good, values: points.value.map((p) => [p.ts, p.fps_avg]) },
+      { name: '1% Low', color: c.warn, values: points.value.map((p) => [p.ts, p.fps_low1]) },
+    ],
+  })
+})
+
 watch(id, () => {
   loadData(false)
 })
@@ -764,7 +837,7 @@ onBeforeUnmount(() => {
           <div class="card-head">
             <div>
               <h3 class="card-title">GPU Usage</h3>
-              <p class="card-sub">Graphics load · Temp {{ fmtTemp(latest?.gpu_temp_c ?? agent.gpu_temp_c) }}</p>
+              <p class="card-sub">{{ gpuSubtitle }}</p>
             </div>
             <div class="chart-type-pills">
               <button
@@ -782,6 +855,31 @@ onBeforeUnmount(() => {
               <div class="stat-trio-item"><div class="k">Min</div><div class="v">{{ fmtPct(gpuStat.min, 1) }}</div></div>
               <div class="stat-trio-item"><div class="k">Avg</div><div class="v">{{ fmtPct(gpuStat.avg, 1) }}</div></div>
               <div class="stat-trio-item"><div class="k">Peak</div><div class="v">{{ fmtPct(gpuStat.peak, 1) }}</div></div>
+            </div>
+            <div
+              v-if="gpuDevices.length"
+              style="display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px"
+            >
+              <div
+                v-for="g in gpuDevices"
+                :key="`${g.index}-${g.name}`"
+                class="between wrap"
+                style="padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface-2); font-size: 12px; gap: 8px"
+              >
+                <div class="inline wrap" style="gap: 6px; min-width: 0">
+                  <span class="badge badge-info mono" style="font-size: 10.5px; padding: 1px 6px">GPU {{ g.index }}</span>
+                  <strong class="truncate" style="max-width: 240px">{{ g.name }}</strong>
+                  <span v-if="g.kind" class="badge badge-neutral" style="font-size: 10px; padding: 1px 6px">{{ g.kind }}</span>
+                </div>
+                <div class="inline mono faint" style="gap: 10px; font-size: 11.5px">
+                  <strong style="color: var(--text)">{{ fmtPct(g.pct, 1) }}</strong>
+                  <span v-if="g.temp_c != null">{{ fmtTemp(g.temp_c) }}</span>
+                  <span v-if="g.power_w != null">{{ fmtW(g.power_w) }}</span>
+                  <span v-if="g.vram_used_bytes != null && g.vram_total_bytes">
+                    {{ fmtBytes(g.vram_used_bytes, 1) }} / {{ fmtBytes(g.vram_total_bytes, 0) }}
+                  </span>
+                </div>
+              </div>
             </div>
             <EndpointChart :option="gpuOption" height="240px" />
           </div>
@@ -896,6 +994,44 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- Row 3.5: Gaming Frame Rate (FPS) — automatic zero-overlay capture -->
+      <div v-if="hasFps || agent.os === 'windows'" class="card mb">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">
+              Gaming Frame Rate (FPS)
+              <span v-if="fpsProcess" class="badge badge-good mono" style="margin-left: 8px; font-size: 11px">{{ fpsProcess }}</span>
+            </h3>
+            <p class="card-sub">
+              {{ hasFps ? 'Automatic zero-overlay DirectX / Vulkan frame telemetry (Avg & 1% Low)' : 'Zero-overlay Windows ETW capture stands by automatically during gaming sessions' }}
+            </p>
+          </div>
+          <div v-if="hasFps" class="chart-type-pills">
+            <button
+              v-for="ct in CHART_TYPES"
+              :key="ct.key"
+              class="chart-type-pill"
+              :class="{ active: chartTypes.fps === ct.key }"
+              @click="setChartType('fps', ct.key)"
+            >{{ ct.label }}</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <template v-if="hasFps">
+            <div class="stat-trio">
+              <div class="stat-trio-item"><div class="k">Current</div><div class="v">{{ fmtFps(latest?.fps_avg ?? agent.fps_avg) }}</div></div>
+              <div class="stat-trio-item"><div class="k">Avg</div><div class="v">{{ fmtFps(fpsAvgStat.avg) }}</div></div>
+              <div class="stat-trio-item"><div class="k">1% Low</div><div class="v">{{ fmtFps(latest?.fps_low1 ?? fpsLow1Stat.avg ?? agent.fps_low1) }}</div></div>
+              <div class="stat-trio-item"><div class="k">Peak</div><div class="v">{{ fmtFps(fpsMaxStat.peak ?? fpsAvgStat.peak) }}</div></div>
+            </div>
+            <EndpointChart :option="fpsOption" height="220px" />
+          </template>
+          <div v-else class="faint" style="font-size: 12.5px; padding: 10px 2px">
+            No active game in this time window. Launch any DirectX 9/10/11/12 or Vulkan game on this Windows computer — FPS (Avg, 1% Low, Peak) will appear here automatically with no overlay or DLL injection needed.
+          </div>
+        </div>
+      </div>
+
       <!-- Row 4: Internal Storage Drives (Motherboard-Attached Only) -->
       <div class="card flush mb">
         <div class="card-head">
@@ -983,8 +1119,12 @@ onBeforeUnmount(() => {
                       <div class="meter-bar" :class="storageLifespanTone(d.lifespan_pct)">
                         <i :style="{ width: Math.min(100, Math.max(0, d.lifespan_pct)) + '%' }"></i>
                       </div>
-                      <div v-if="d.io_errors && d.io_errors > 0" class="cell-sub" style="color: var(--crit)">
-                        {{ fmtNumber(d.io_errors) }} I/O errors
+                      <div
+                        v-if="d.io_errors && d.io_errors > 0"
+                        class="cell-sub"
+                        :style="{ color: d.io_errors >= 10 ? 'var(--crit)' : 'var(--warn)' }"
+                      >
+                        {{ fmtNumber(d.io_errors) }} {{ (d.interface || '').toLowerCase().includes('nvme') ? 'media errors' : 'bad sectors' }}
                       </div>
                     </div>
                     <div v-else class="faint mono" style="font-size: 12px">

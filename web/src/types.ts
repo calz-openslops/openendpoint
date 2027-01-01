@@ -43,6 +43,18 @@ export interface StorageDriveTelemetry {
   busy_pct: number | null
 }
 
+export interface GpuDeviceTelemetry {
+  index: number
+  name: string
+  kind: string
+  vendor: string
+  pct: number | null
+  temp_c: number | null
+  power_w: number | null
+  vram_used_bytes: number | null
+  vram_total_bytes: number | null
+}
+
 export interface MonitorInfo {
   name?: string
   port?: string
@@ -177,6 +189,7 @@ export interface Agent {
   ram_detail?: string
   storage_drives?: StorageDrive[]
   storage_health?: StorageDriveTelemetry[]
+  gpu_telemetry?: GpuDeviceTelemetry[]
   monitors?: MonitorInfo[]
   inventory_synced_at?: number | null
   custom_fields?: Record<string, string>

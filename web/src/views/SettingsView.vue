@@ -1,24 +1,26 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
-import { api, apiUpload } from '../api'
+import { api, apiUpload, downloadBlob } from '../api'
 import { onLive } from '../live'
 import { toast, copyText } from '../toast'
 import { isAdmin, session } from '../session'
-import { fmtBytes, relative, initials, money } from '../utils'
+import { fmtBytes, fmtDuration, fmtDateTime, relative, initials, money } from '../utils'
 import type { Agent, AgentVersion, User } from '../types'
+
+type SettingsTab = 'general' | 'monitoring' | 'alerts' | 'updates' | 'deployment' | 'users' | 'logs' | 'account'
 
 const route = useRoute()
 const initialTab = (() => {
   const q = String(route.query.tab || '')
-  if (isAdmin() && ['general', 'monitoring', 'alerts', 'updates', 'deployment', 'users', 'account'].includes(q)) {
-    return q as 'general' | 'monitoring' | 'alerts' | 'updates' | 'deployment' | 'users' | 'account'
+  if (isAdmin() && ['general', 'monitoring', 'alerts', 'updates', 'deployment', 'users', 'logs', 'account'].includes(q)) {
+    return q as SettingsTab
   }
   return isAdmin() ? 'general' : 'account'
 })()
-const tab = ref<'general' | 'monitoring' | 'alerts' | 'updates' | 'deployment' | 'users' | 'account'>(initialTab)
+const tab = ref<SettingsTab>(initialTab)
 const admin = computed(() => isAdmin())
 const loading = ref(true)
 const saving = ref(false)
@@ -64,6 +66,110 @@ const showUser = ref(false)
 const editingUser = ref<User | null>(null)
 const savingUser = ref(false)
 const userForm = reactive({ username: '', password: '', role: 'normal', disabled: false })
+
+// OpenEndpoint Server System Logs (Phase 4.5)
+interface ServerLogEntry {
+  seq: number
+  ts: number
+  level: string
+  target: string
+  message: string
+}
+const serverLogs = ref<ServerLogEntry[]>([])
+const loadingServerLogs = ref(false)
+const serverLogLevel = ref<'ALL' | 'ERROR' | 'WARN' | 'INFO'>('ALL')
+const serverLogQuery = ref('')
+const serverLogAutoRefresh = ref(true)
+const serverLogMeta = reactive({
+  buffered: 0,
+  capacity: 2000,
+  total_captured: 0,
+  version: '',
+  uptime_secs: 0,
+  redis: '',
+  counts: { error: 0, warn: 0, info: 0 },
+})
+let serverLogTimer: number | undefined
+
+async function loadServerLogs(quiet = false) {
+  if (!admin.value) return
+  if (!quiet) loadingServerLogs.value = true
+  try {
+    const params = new URLSearchParams()
+    if (serverLogLevel.value !== 'ALL') params.set('level', serverLogLevel.value)
+    if (serverLogQuery.value.trim()) params.set('q', serverLogQuery.value.trim())
+    params.set('limit', '500')
+    const data = await api<any>(`/settings/logs?${params.toString()}`)
+    serverLogs.value = Array.isArray(data.entries) ? data.entries : []
+    serverLogMeta.buffered = data.buffered ?? 0
+    serverLogMeta.capacity = data.capacity ?? 2000
+    serverLogMeta.total_captured = data.total_captured ?? 0
+    serverLogMeta.version = data.version ?? form.version
+    serverLogMeta.uptime_secs = data.uptime_secs ?? 0
+    serverLogMeta.redis = data.redis ?? ''
+    serverLogMeta.counts = data.counts ?? { error: 0, warn: 0, info: 0 }
+  } catch (e: any) {
+    if (!quiet) toast(e?.message || 'Failed to load system logs', 'error')
+  } finally {
+    loadingServerLogs.value = false
+  }
+}
+
+async function clearServerLogs() {
+  if (!confirm('Clear the in-memory OpenEndpoint server log buffer?')) return
+  try {
+    await api('/settings/logs', { method: 'DELETE' })
+    toast('System log buffer cleared')
+    await loadServerLogs()
+  } catch (e: any) {
+    toast(e?.message || 'Failed to clear logs', 'error')
+  }
+}
+
+function formatServerLogsText() {
+  return serverLogs.value
+    .slice()
+    .reverse()
+    .map((e) => `${new Date(e.ts).toISOString()} [${e.level.padEnd(5)}] ${e.target}: ${e.message}`)
+    .join('\n')
+}
+
+function downloadServerLogs() {
+  const text = formatServerLogsText()
+  if (!text) {
+    toast('No log lines to export', 'error')
+    return
+  }
+  const blob = new Blob([text + '\n'], { type: 'text/plain;charset=utf-8' })
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  downloadBlob(blob, `openendpoint-server-${stamp}.log`)
+  toast('Downloaded server log file')
+}
+
+function logLevelClass(level: string) {
+  if (level === 'ERROR') return 'badge-critical'
+  if (level === 'WARN') return 'badge-warning'
+  return 'badge-info'
+}
+
+watch(tab, (t) => {
+  clearInterval(serverLogTimer)
+  serverLogTimer = undefined
+  if (t === 'logs' && admin.value) {
+    loadServerLogs()
+    if (serverLogAutoRefresh.value) {
+      serverLogTimer = window.setInterval(() => loadServerLogs(true), 5000)
+    }
+  }
+})
+
+watch(serverLogAutoRefresh, (on) => {
+  clearInterval(serverLogTimer)
+  serverLogTimer = undefined
+  if (on && tab.value === 'logs' && admin.value) {
+    serverLogTimer = window.setInterval(() => loadServerLogs(true), 5000)
+  }
+})
 
 const form = reactive<Record<string, string>>({
   site_name: 'openendpoint',
@@ -630,6 +736,12 @@ onMounted(() => {
     loadVersions()
     loadFleetAgents()
     loadUsers()
+    if (tab.value === 'logs') {
+      loadServerLogs()
+      if (serverLogAutoRefresh.value) {
+        serverLogTimer = window.setInterval(() => loadServerLogs(true), 5000)
+      }
+    }
     offLive = onLive((event) => {
       if (['agent_seen', 'agent_updated', 'update_status', 'agent_enrolled', 'agent_deleted'].includes(event.type)) {
         clearTimeout(fleetTimer)
@@ -648,6 +760,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   offLive?.()
   clearTimeout(fleetTimer)
+  clearInterval(serverLogTimer)
 })
 </script>
 
@@ -672,6 +785,10 @@ onBeforeUnmount(() => {
         <button class="tab" :class="{ active: tab === 'updates' }" @click="tab = 'updates'">Agent updates</button>
         <button class="tab" :class="{ active: tab === 'deployment' }" @click="tab = 'deployment'">Deployment</button>
         <button class="tab" :class="{ active: tab === 'users' }" @click="tab = 'users'">Users</button>
+        <button class="tab" :class="{ active: tab === 'logs' }" @click="tab = 'logs'">
+          System Logs
+          <span v-if="serverLogMeta.counts.error > 0" class="badge badge-critical" style="margin-left: 6px; padding: 0 5px; font-size: 10px">{{ serverLogMeta.counts.error }}</span>
+        </button>
       </template>
       <button class="tab" :class="{ active: tab === 'account' }" @click="tab = 'account'">Account</button>
     </div>
@@ -726,7 +843,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="form-row">
               <div class="field"><label class="label">Log tail lines on install</label><input v-model="form.log_tail_lines" class="input" type="number" min="50" max="5000" /></div>
-              <div class="field"><label class="label">FPS overlay file</label><input v-model="form.fps_file" class="input" placeholder="C:\ProgramData\OpenEndpoint\fps.json or /var/lib/openendpoint/fps.json" /><div class="faint" style="font-size: 11px">JSON with avg, max, low1 — written by RTSS, PresentMon or a custom overlay.</div></div>
+              <div class="field"><label class="label">FPS overlay file (optional override)</label><input v-model="form.fps_file" class="input" placeholder="Leave blank for automatic zero-overlay Windows ETW FPS capture" /><div class="faint" style="font-size: 11px">Windows agents automatically capture gaming FPS via native ETW with no overlay. Optionally point to a JSON file (avg, max, low1) to override.</div></div>
             </div>
             <div class="form-row">
               <div class="field"><label class="label">Collect security logs</label><select v-model="form.collect_security_logs" class="select"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
@@ -1083,8 +1200,9 @@ onBeforeUnmount(() => {
               <div class="code-block">{{ installCommand }}<button class="copy-btn" @click="copyText(installCommand)"><Icon name="copy" :size="14" /></button></div>
               <div class="grid cols-2 mt">
                 <div class="mini-stat"><div class="k">Linux installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.sh</div></div>
-                <div class="mini-stat"><div class="k">Windows installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.exe</div></div>
-                <div class="mini-stat"><div class="k">Debian package</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.deb</div></div>
+                <div class="mini-stat"><div class="k">Windows Setup (.exe)</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.exe</div></div>
+                <div class="mini-stat"><div class="k">Windows Enterprise (.msi)</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.msi</div></div>
+                <div class="mini-stat"><div class="k">Debian package (.deb)</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.deb</div></div>
                 <div class="mini-stat"><div class="k">PowerShell script</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.ps1</div></div>
               </div>
             </div>
@@ -1100,6 +1218,100 @@ onBeforeUnmount(() => {
               </ol>
               <div class="divider"></div>
               <p class="auth-note">Rotation invalidates the old enrollment key for <em>new</em> machines only. Existing agent keys are unaffected.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="tab === 'logs'" class="form-grid" style="gap: 16px">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">OpenEndpoint Server Logs</h3>
+              <p class="card-sub">
+                Live in-memory diagnostic logs from the server container (v{{ serverLogMeta.version || form.version }} · uptime {{ fmtDuration(serverLogMeta.uptime_secs) }} · Redis {{ serverLogMeta.redis || 'ok' }}). Sensitive credentials are automatically redacted.
+              </p>
+            </div>
+            <div class="card-actions inline wrap" style="gap: 8px">
+              <label class="check" style="margin: 0; font-size: 12px">
+                <input v-model="serverLogAutoRefresh" type="checkbox" />
+                <span>Auto-refresh (5s)</span>
+              </label>
+              <button class="btn btn-sm" :disabled="loadingServerLogs" @click="loadServerLogs()">
+                <Icon name="refresh" :size="14" :class="loadingServerLogs ? 'spinner' : ''" /> Refresh
+              </button>
+              <button class="btn btn-sm" :disabled="!serverLogs.length" @click="copyText(formatServerLogsText())">
+                <Icon name="copy" :size="14" /> Copy
+              </button>
+              <button class="btn btn-sm" :disabled="!serverLogs.length" @click="downloadServerLogs">
+                <Icon name="download" :size="14" /> Download .log
+              </button>
+              <button class="btn btn-sm btn-danger" :disabled="!serverLogs.length" @click="clearServerLogs">
+                <Icon name="trash" :size="14" /> Clear
+              </button>
+            </div>
+          </div>
+
+          <div class="card-body">
+            <div class="between wrap mb" style="gap: 10px">
+              <div class="range-pills">
+                <button
+                  class="range-pill"
+                  :class="{ active: serverLogLevel === 'ALL' }"
+                  @click="serverLogLevel = 'ALL'; loadServerLogs()"
+                >All ({{ serverLogMeta.buffered }})</button>
+                <button
+                  class="range-pill"
+                  :class="{ active: serverLogLevel === 'ERROR' }"
+                  @click="serverLogLevel = 'ERROR'; loadServerLogs()"
+                >Errors ({{ serverLogMeta.counts.error }})</button>
+                <button
+                  class="range-pill"
+                  :class="{ active: serverLogLevel === 'WARN' }"
+                  @click="serverLogLevel = 'WARN'; loadServerLogs()"
+                >Warn+ ({{ serverLogMeta.counts.warn + serverLogMeta.counts.error }})</button>
+                <button
+                  class="range-pill"
+                  :class="{ active: serverLogLevel === 'INFO' }"
+                  @click="serverLogLevel = 'INFO'; loadServerLogs()"
+                >Info ({{ serverLogMeta.counts.info }})</button>
+              </div>
+              <div class="inline" style="gap: 8px; flex: 1; max-width: 380px">
+                <input
+                  v-model="serverLogQuery"
+                  class="input"
+                  placeholder="Filter by module, agent, or error text…"
+                  @keyup.enter="loadServerLogs()"
+                />
+                <button class="btn btn-sm" @click="loadServerLogs()">Filter</button>
+              </div>
+            </div>
+
+            <div class="faint mono" style="font-size: 11px; margin-bottom: 10px">
+              Showing {{ serverLogs.length }} of {{ serverLogMeta.buffered }} buffered entries (ring capacity {{ serverLogMeta.capacity }}, {{ serverLogMeta.total_captured }} total since start) · newest first
+            </div>
+
+            <div
+              style="max-height: 540px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); font-family: var(--font-mono); font-size: 12px"
+            >
+              <div v-if="loadingServerLogs && !serverLogs.length" class="empty" style="padding: 40px">
+                <span class="spinner"></span> Loading system logs…
+              </div>
+              <div v-else-if="!serverLogs.length" class="empty" style="padding: 40px">
+                No matching log entries.
+              </div>
+              <div
+                v-for="entry in serverLogs"
+                :key="entry.seq"
+                style="display: grid; grid-template-columns: 155px 68px 210px 1fr; gap: 10px; padding: 7px 12px; border-bottom: 1px solid var(--line); align-items: baseline"
+              >
+                <span class="faint" style="font-size: 11px; white-space: nowrap">{{ fmtDateTime(entry.ts) }}</span>
+                <span>
+                  <span class="badge" :class="logLevelClass(entry.level)" style="font-size: 10px; padding: 1px 6px">{{ entry.level }}</span>
+                </span>
+                <span class="faint truncate" :title="entry.target" style="font-size: 11px">{{ entry.target }}</span>
+                <span style="word-break: break-word; color: var(--text)">{{ entry.message }}</span>
+              </div>
             </div>
           </div>
         </div>

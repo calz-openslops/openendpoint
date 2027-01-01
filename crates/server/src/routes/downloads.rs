@@ -266,6 +266,7 @@ async fn artifact(
         "deb" => "application/vnd.debian.binary-package",
         "rpm" => "application/x-rpm",
         "exe" => "application/vnd.microsoft.portable-executable",
+        "msi" => "application/x-msi",
         "ps1" | "sh" => "text/plain; charset=utf-8",
         "pkg" | "zst" => "application/octet-stream",
         _ => "application/octet-stream",

@@ -254,7 +254,10 @@ const fpsOption = computed(() => {
     tooltip: { ...baseOption().tooltip, formatter: tooltipTimeFormatter([{ valueFormatter: (v: number) => `${v.toFixed(1)} fps` }]) },
     xAxis: timeAxis(span.value),
     yAxis: valueAxis('FPS', (v: number) => `${v}`),
-    series: [lineSeries('FPS avg', points.value.map((p) => [p.ts, p.fps_avg]), c.good, true)],
+    series: [
+      lineSeries('FPS avg', points.value.map((p) => [p.ts, p.fps_avg]), c.good, true),
+      lineSeries('1% low', points.value.map((p) => [p.ts, p.fps_low1]), c.warn, false),
+    ],
   }
 })
 
@@ -390,7 +393,7 @@ onBeforeUnmount(() => {
       <div class="grid cols-4 mb">
         <div class="card" style="padding: 14px 16px"><div class="label">Tags</div><div class="inline wrap mt-sm"><span v-for="t in agent.tags" :key="t" class="chip">{{ t }}</span><span v-if="!agent.tags.length" class="faint" style="font-size: 12px">No tags</span></div></div>
         <div class="card" style="padding: 14px 16px"><div class="label">Disk</div><div class="mt-sm" style="font-size: 13px">{{ fmtBytes(agent.disk_used) }} of {{ fmtBytes(agent.disk_total) }}</div><div class="progress mt-sm"><div :style="{ width: Math.min(100, agent.disk_pct || 0) + '%' }"></div></div></div>
-        <div class="card" style="padding: 14px 16px"><div class="label">Frame telemetry</div><div class="mt-sm" style="font-size: 13px">{{ latest?.fps_avg ? `${latest.fps_avg.toFixed(0)} fps avg · ${latest.fps_low1?.toFixed(0)} 1% low` : 'No FPS overlay data' }}</div><div class="faint" style="font-size: 11px; margin-top: 3px">Optional overlay file</div></div>
+        <div class="card" style="padding: 14px 16px"><div class="label">Frame telemetry</div><div class="mt-sm" style="font-size: 13px">{{ latest?.fps_avg ? `${latest.fps_avg.toFixed(0)} fps avg · ${latest.fps_low1?.toFixed(0) ?? '—'} 1% low` : 'Idle (auto-captured in games)' }}</div><div class="faint" style="font-size: 11px; margin-top: 3px">Zero-overlay ETW or JSON override</div></div>
         <div class="card" style="padding: 14px 16px"><div class="label">Tool 2 · Logs &amp; alerts</div><div class="mt-sm" style="font-size: 13px">{{ agent.stats?.open_alerts || 0 }} open alerts · {{ agent.stats?.logs?.toLocaleString() || 0 }} log events</div><div class="faint" style="font-size: 11px; margin-top: 3px">Recorded endpoint events</div></div>
       </div>
 
@@ -426,7 +429,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="hasFps" class="card">
-          <div class="card-head"><div><h3 class="card-title">Frame rate</h3><p class="card-sub">Average FPS from overlay telemetry</p></div></div>
+          <div class="card-head"><div><h3 class="card-title">Frame rate</h3><p class="card-sub">Average &amp; 1% low FPS (automatic zero-overlay gaming telemetry)</p></div></div>
           <div class="card-body">
             <EndpointChart :option="fpsOption" height="240px" />
           </div>

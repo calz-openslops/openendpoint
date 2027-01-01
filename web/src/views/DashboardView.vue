@@ -5,7 +5,7 @@ import Icon from '../components/Icon.vue'
 import { api } from '../api'
 import { onLive } from '../live'
 import { fmtBytes, fmtPct, fmtTemp, fmtW, initials, relative } from '../utils'
-import type { Agent, StorageDriveTelemetry } from '../types'
+import type { Agent, GpuDeviceTelemetry, StorageDriveTelemetry } from '../types'
 
 type SortKey = 'name' | 'cpu_pct' | 'mem_pct' | 'gpu_pct' | 'disk_pct' | 'system_power_w' | 'battery_health_pct' | 'online'
 
@@ -130,6 +130,26 @@ function internalStorageSummary(a: Agent) {
   return { count, pct, maxTemp, minLife, tone }
 }
 
+function gpuSummary(a: Agent) {
+  const list = Array.isArray(a.gpu_telemetry) ? a.gpu_telemetry : []
+  const primary = list.find((g) => g.kind === 'Discrete' && (g.pct ?? 0) > 0) || list[0] || null
+  const pct = a.gpu_pct ?? primary?.pct ?? null
+  const temp = a.gpu_temp_c ?? primary?.temp_c ?? null
+  const rawName = primary?.name || a.gpu_model || ''
+  const shortName = rawName
+    .replace(/\(R\)|\(TM\)|Graphics|Corporation/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const label = list.length > 1
+    ? `${list.length} GPUs`
+    : primary
+      ? `GPU ${primary.index}${primary.kind === 'Integrated' ? ' iGPU' : ''}`
+      : shortName
+        ? shortName.slice(0, 18)
+        : ''
+  return { pct, temp, label, title: list.map((g) => `GPU ${g.index}: ${g.name} (${g.kind})`).join('\n') || rawName }
+}
+
 function patchLiveMetric(event: any) {
   const idx = agents.value.findIndex((a) => a.id === event.agent_id)
   if (idx === -1) {
@@ -146,6 +166,9 @@ function patchLiveMetric(event: any) {
   const storageHealth = Array.isArray(event.extra?.storage_drives)
     ? (event.extra.storage_drives as StorageDriveTelemetry[])
     : cur.storage_health
+  const gpuTelemetry = Array.isArray(event.extra?.gpus)
+    ? (event.extra.gpus as GpuDeviceTelemetry[])
+    : cur.gpu_telemetry
   agents.value[idx] = {
     ...cur,
     online: !cur.disabled,
@@ -164,6 +187,7 @@ function patchLiveMetric(event: any) {
     disk_total: diskTotal,
     disk_pct: diskPct,
     storage_health: storageHealth,
+    gpu_telemetry: gpuTelemetry,
     battery_pct: typeof event.battery_pct === 'number' ? event.battery_pct : cur.battery_pct,
     battery_health_pct: typeof event.battery_health_pct === 'number' ? event.battery_health_pct : cur.battery_health_pct,
     battery_cycles: typeof event.battery_cycles === 'number' ? event.battery_cycles : cur.battery_cycles,
@@ -329,17 +353,21 @@ onBeforeUnmount(() => {
                 </div>
               </td>
 
-              <!-- GPU -->
-              <td>
-                <div v-if="a.gpu_pct != null" class="meter-cell">
+              <!-- GPU (Auto GPU 0 Integrated + Discrete) -->
+              <td :title="gpuSummary(a).title">
+                <div v-if="gpuSummary(a).pct != null" class="meter-cell">
                   <div class="meter-top">
-                    <span class="mono" style="font-weight: 700">{{ fmtPct(a.gpu_pct, 1) }}</span>
-                    <span v-if="a.gpu_temp_c != null" class="faint mono" style="font-size: 11px">{{ fmtTemp(a.gpu_temp_c) }}</span>
+                    <span class="mono" style="font-weight: 700">{{ fmtPct(gpuSummary(a).pct, 1) }}</span>
+                    <span class="faint mono" style="font-size: 11px">
+                      <template v-if="gpuSummary(a).temp != null">{{ fmtTemp(gpuSummary(a).temp) }}</template>
+                      <template v-else-if="gpuSummary(a).label">{{ gpuSummary(a).label }}</template>
+                    </span>
                   </div>
-                  <div class="meter-bar" :class="pctTone(a.gpu_pct)">
-                    <i :style="{ width: Math.min(100, Math.max(0, a.gpu_pct || 0)) + '%' }"></i>
+                  <div class="meter-bar" :class="pctTone(gpuSummary(a).pct)">
+                    <i :style="{ width: Math.min(100, Math.max(0, gpuSummary(a).pct || 0)) + '%' }"></i>
                   </div>
                 </div>
+                <span v-else-if="a.gpu_model" class="faint" style="font-size: 11.5px">{{ gpuSummary(a).label || 'GPU 0' }}</span>
                 <span v-else class="faint">—</span>
               </td>
 

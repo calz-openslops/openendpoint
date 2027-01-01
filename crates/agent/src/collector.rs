@@ -1,4 +1,5 @@
 use crate::config::AgentSettings;
+use crate::fps::FpsMonitor;
 use crate::gpu::{GpuSample, GpuSampler};
 use crate::power::CpuPowerSampler;
 #[cfg(target_os = "linux")]
@@ -6,21 +7,10 @@ use crate::power::read_millideg;
 use openendpoint_common::{
     DeviceLocation, HardwareInventory, MetricsSample, StorageDriveTelemetry,
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use sysinfo::{Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
-
-#[derive(Deserialize)]
-struct FpsOverlay {
-    #[serde(default)]
-    avg: Option<f64>,
-    #[serde(default)]
-    max: Option<f64>,
-    #[serde(default, alias = "1pct_low", alias = "one_percent_low", alias = "low_1")]
-    low1: Option<f64>,
-}
 
 #[derive(Default, Clone)]
 struct BatterySample {
@@ -40,10 +30,16 @@ pub struct Collector {
     prev_disk: Option<(u64, u64, Instant)>,
     cpu_power: CpuPowerSampler,
     gpu: GpuSampler,
+    fps: FpsMonitor,
     last_gpu: Option<GpuSample>,
+    /// Cached computer / motherboard model (static hardware, probed once).
+    cached_computer_model: Option<Option<String>>,
     /// Cached battery reading (sampled once a minute to keep CPU near zero).
     battery_cache: Option<(Instant, BatterySample)>,
-    /// Cached ACPI thermal-zone reading (Windows fallback, refreshed once a minute).
+    /// Cached static laptop battery health & cycle count (refreshed every 6h; never runs on desktops).
+    #[cfg(windows)]
+    win_battery_static: Option<(Instant, Option<f64>, Option<i32>)>,
+    /// Cached ACPI thermal-zone reading (Windows fallback, refreshed once per 5 min when PawnIO unavailable).
     #[cfg(windows)]
     wmi_temp: Option<(Instant, Option<f64>)>,
     /// Native Microsoft-signed PawnIO CPU thermal & RAPL power reader (Windows).
@@ -51,12 +47,35 @@ pub struct Collector {
     pawnio: crate::pawnio::PawnIoCpuSensor,
     /// Cached internal motherboard storage drive telemetry (usage, thermal, lifespan, throughput).
     storage_cache: Option<(Instant, Vec<StorageDriveTelemetry>)>,
+    /// Static Windows physical disk topology & drive-letter mounts (probed once at startup + every 30m).
+    #[cfg(windows)]
+    win_static_drives: Option<(Instant, Vec<WinStaticDrive>)>,
+    /// Native Win32 SMART thermal/lifespan cache per disk ID (refreshed every 120s when not gaming).
+    #[cfg(windows)]
+    win_smart_cache: HashMap<String, (Instant, crate::smart::DriveSmart)>,
+    /// Native Win32 PDH PhysicalDisk throughput/busy counter handle (zero PowerShell!).
+    #[cfg(windows)]
+    win_disk_pdh: Option<win_disk_pdh::DiskPdhQuery>,
+    #[cfg(windows)]
+    win_disk_pdh_attempted: bool,
     /// Per-device Linux diskstats counters for read/write/busy throughput deltas.
     #[cfg(target_os = "linux")]
     prev_drive_io: HashMap<String, (u64, u64, u64, Instant)>,
     /// Cached Linux SMART lifespan/power-on hours (refreshed every 10 min).
     #[cfg(target_os = "linux")]
     linux_smart_cache: HashMap<String, (Instant, LinuxSmartInfo)>,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct WinStaticDrive {
+    id: String,
+    model: String,
+    kind: String,
+    interface: String,
+    mounts: Vec<String>,
+    total_bytes: u64,
+    health_status: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -80,6 +99,11 @@ impl Collector {
         sys.refresh_cpu_usage();
         let networks = Networks::new_with_refreshed_list();
         let disks = Disks::new_with_refreshed_list();
+        // On Windows, sysinfo::Components triggers COM/WMI thermal queries on every refresh;
+        // PawnIO provides native zero-overhead CPU thermal/power sensors instead.
+        #[cfg(windows)]
+        let components = Components::new();
+        #[cfg(not(windows))]
         let components = Components::new_with_refreshed_list();
         Self {
             sys,
@@ -91,18 +115,35 @@ impl Collector {
             prev_disk: None,
             cpu_power: CpuPowerSampler::new(),
             gpu: GpuSampler::new(),
+            fps: FpsMonitor::new(),
             last_gpu: None,
+            cached_computer_model: None,
             battery_cache: None,
+            #[cfg(windows)]
+            win_battery_static: None,
             #[cfg(windows)]
             wmi_temp: None,
             #[cfg(windows)]
             pawnio: crate::pawnio::PawnIoCpuSensor::new(),
             storage_cache: None,
+            #[cfg(windows)]
+            win_static_drives: None,
+            #[cfg(windows)]
+            win_smart_cache: HashMap::new(),
+            #[cfg(windows)]
+            win_disk_pdh: None,
+            #[cfg(windows)]
+            win_disk_pdh_attempted: false,
             #[cfg(target_os = "linux")]
             prev_drive_io: HashMap::new(),
             #[cfg(target_os = "linux")]
             linux_smart_cache: HashMap::new(),
         }
+    }
+
+    /// True while a 3D game is actively presenting frames (used to defer non-urgent background work).
+    pub fn is_gaming_active(&self) -> bool {
+        self.fps.is_gaming_active()
     }
 
     pub fn collect(&mut self, cfg: &AgentSettings) -> MetricsSample {
@@ -121,11 +162,13 @@ impl Collector {
         if self.last_list_refresh.elapsed() >= Duration::from_secs(600) {
             self.networks.refresh(true);
             self.disks.refresh(true);
+            #[cfg(not(windows))]
             self.components.refresh(true);
             self.last_list_refresh = Instant::now();
         } else {
             self.networks.refresh(false);
             self.disks.refresh(false);
+            #[cfg(not(windows))]
             self.components.refresh(false);
         }
 
@@ -242,14 +285,21 @@ impl Collector {
             Some(w) => w,
             None => cfg.cpu_tdp_w * (0.12 + 0.88 * (cpu_pct / 100.0).clamp(0.0, 1.0)),
         };
-        let gpu_power_w = gpu.as_ref().map(|g| {
-            g.power_w
-                .unwrap_or_else(|| cfg.gpu_tdp_w * (g.pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0))
+        // Only apply discrete gpu_tdp_w estimation when a discrete GPU is present;
+        // integrated GPUs share the CPU package so their wattage is already inside CPU RAPL.
+        let gpu_power_w = gpu.as_ref().and_then(|g| {
+            g.power_w.or_else(|| {
+                if g.has_discrete {
+                    Some(cfg.gpu_tdp_w * (g.pct.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            })
         });
         let system_power_w = cfg.system_base_w + cpu_power_w + gpu_power_w.unwrap_or(0.0);
         let mut source = String::new();
         source.push_str(if rapl.is_some() { "rapl" } else { "est" });
-        if gpu.is_some() {
+        if gpu_power_w.is_some() {
             source.push_str(if gpu.as_ref().and_then(|g| g.power_w).is_some() {
                 "+gpu-hw"
             } else {
@@ -258,14 +308,25 @@ impl Collector {
         }
         source.push_str("+base");
 
-        // --- battery (cached 60s) ---
+        // --- battery (native Win32 GetSystemPowerStatus on Windows; sysfs on Linux) ---
         let bat = self.sample_battery();
 
-        let (fps_avg, fps_max, fps_low1) = read_fps(cfg.fps_file.as_deref());
+        // --- Gaming FPS (built-in zero-overlay Windows ETW DXGI/D3D9 + optional fps_file override) ---
+        let fps = self.fps.sample(cfg.fps_file.as_deref());
+        let (fps_avg, fps_max, fps_low1) = (fps.avg, fps.max, fps.low1);
+
         let mut extra_map = serde_json::Map::new();
         extra_map.insert("power_source".into(), json!(source));
+        if let Some(proc_name) = fps.process {
+            extra_map.insert("fps_process".into(), json!(proc_name));
+        }
         if let Some(g) = gpu.as_ref() {
-            extra_map.insert("gpu_name".into(), json!(g.name));
+            if !g.name.is_empty() {
+                extra_map.insert("gpu_name".into(), json!(g.name));
+            }
+            if !g.devices.is_empty() {
+                extra_map.insert("gpus".into(), json!(g.devices));
+            }
         }
         if !storage_drives.is_empty() {
             extra_map.insert("storage_drives".into(), json!(storage_drives));
@@ -353,8 +414,33 @@ impl Collector {
             }));
         }
 
-        let computer_model = collect_computer_model();
-        let storage_drives = collect_storage_drives();
+        let computer_model = if let Some(ref cached) = self.cached_computer_model {
+            cached.clone()
+        } else {
+            let m = collect_computer_model();
+            self.cached_computer_model = Some(m.clone());
+            m
+        };
+        // Reuse cached internal storage topology when available to avoid redundant PowerShell spawns.
+        let storage_drives = if let Some((_, ref cached)) = self.storage_cache {
+            if !cached.is_empty() {
+                cached
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "model": d.model,
+                            "kind": d.kind,
+                            "size_bytes": d.total_bytes,
+                            "interface": d.interface,
+                        })
+                    })
+                    .collect()
+            } else {
+                collect_storage_drives()
+            }
+        } else {
+            collect_storage_drives()
+        };
         let monitors = collect_monitors();
         let gpu_model = self
             .last_gpu
@@ -387,15 +473,17 @@ impl Collector {
                 return cached.clone();
             }
         }
+        #[cfg(windows)]
+        let sample = self.read_windows_battery_native();
+        #[cfg(not(windows))]
         let sample = read_battery();
         self.battery_cache = Some((Instant::now(), sample.clone()));
         sample
     }
 
     fn sample_storage_health(&mut self) -> Vec<StorageDriveTelemetry> {
-        #[cfg(windows)]
-        const TTL: Duration = Duration::from_secs(30);
-        #[cfg(not(windows))]
+        // Both platforms now use native zero-PowerShell APIs (Win32 PDH + GetDiskFreeSpaceExW on Windows,
+        // sysfs + /proc/diskstats on Linux), so 15s refresh costs < 1ms and ~0 RAM.
         const TTL: Duration = Duration::from_secs(15);
 
         if let Some((at, ref cached)) = self.storage_cache {
@@ -410,153 +498,116 @@ impl Collector {
 
     #[cfg(windows)]
     fn collect_internal_storage_health(&mut self) -> Vec<StorageDriveTelemetry> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // Collect ALL motherboard-attached drives (NVMe, SATA, SAS, RAID, ATA); strictly exclude USB/SD/Virtual.
-        // Note: MSFT_PhysicalDisk BusType enum values: 7=USB, 12=SD, 13=MMC, 14=Virtual, 15=FileBackedVirtual, 16=Spaces, 17=NVMe.
-        let script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$excluded = @('USB','SD','MMC','FileBackedVirtual','Virtual','Unknown','Spaces','0','7','12','13','14','15','16')
-$perf = @(Get-CimInstance -ClassName Win32_PerfFormattedData_PerfDisk_PhysicalDisk 2>$null)
-$disks = @(Get-PhysicalDisk 2>$null | Where-Object {
-  $bt = "$($_.BusType)"
-  $bt -and ($excluded -notcontains $bt) -and ($bt -notmatch 'USB|Virtual|SD|MMC')
-})
-$out = @()
-foreach ($d in $disks) {
-  $id = "$($d.DeviceId)"
-  $bt = "$($d.BusType)"
-  if ($bt -eq '17') { $bt = 'NVMe' }
-  elseif ($bt -eq '11') { $bt = 'SATA' }
-  elseif ($bt -eq '8') { $bt = 'RAID' }
-  elseif ($bt -eq '10') { $bt = 'SAS' }
-  $mt = "$($d.MediaType)"
-  $kind = if ($bt -eq 'NVMe') { 'M.2 NVMe' } elseif ($mt -eq 'SSD' -or $mt -eq '4') { 'SSD' } elseif ($mt -eq 'HDD' -or $mt -eq '3') { 'HDD' } else { 'Drive' }
-
-  $rel = $null
-  try { $rel = Get-StorageReliabilityCounter -PhysicalDisk $d 2>$null } catch {}
-  $temp = $null
-  if ($rel -and $null -ne $rel.Temperature -and $rel.Temperature -gt 0 -and $rel.Temperature -lt 120) {
-    $temp = [double]$rel.Temperature
-  }
-  $lifespan = $null
-  if ($rel -and $null -ne $rel.Wear -and $rel.Wear -ge 0 -and $rel.Wear -le 100) {
-    $lifespan = [double](100 - $rel.Wear)
-  }
-  $poh = if ($rel -and $null -ne $rel.PowerOnHours -and $rel.PowerOnHours -gt 0) { [int64]$rel.PowerOnHours } else { $null }
-  $errs = $null
-  if ($rel -and ($null -ne $rel.ReadErrorsTotal -or $null -ne $rel.WriteErrorsTotal)) {
-    $errs = [int64]([int64]$rel.ReadErrorsTotal + [int64]$rel.WriteErrorsTotal)
-  }
-
-  $mounts = @()
-  [int64]$volTotal = 0
-  [int64]$volUsed = 0
-  try {
-    $diskNum = [int]$id
-    $vols = @(Get-Disk -Number $diskNum 2>$null | Get-Partition 2>$null | Get-Volume 2>$null)
-    foreach ($v in $vols) {
-      if ($v.Size -and $v.Size -gt 0 -and $null -ne $v.SizeRemaining) {
-        $u = [int64]$v.Size - [int64]$v.SizeRemaining
-        if ($u -lt 0) { $u = 0 }
-        $volTotal += [int64]$v.Size
-        $volUsed += $u
-      }
-      if ($v.DriveLetter) {
-        $dl = "$($v.DriveLetter):"
-        if ($mounts -notcontains $dl) { $mounts += $dl }
-      }
-    }
-  } catch {}
-  $usagePct = if ($volTotal -gt 0) { [math]::Round(($volUsed * 100.0) / $volTotal, 1) } else { $null }
-
-  $pMatch = $perf | Where-Object { $_.Name -match "^$id(\s|$)" } | Select-Object -First 1
-  $rBps = if ($pMatch -and $null -ne $pMatch.DiskReadBytesPersec) { [double]$pMatch.DiskReadBytesPersec } else { $null }
-  $wBps = if ($pMatch -and $null -ne $pMatch.DiskWriteBytesPersec) { [double]$pMatch.DiskWriteBytesPersec } else { $null }
-  $busy = if ($pMatch -and $null -ne $pMatch.PercentDiskTime) { [math]::Min(100.0, [math]::Max(0.0, [double]$pMatch.PercentDiskTime)) } else { $null }
-
-  $out += @{
-    id = $id
-    model = "$($d.FriendlyName)".Trim()
-    kind = $kind
-    interface = $bt
-    mounts = $mounts
-    total_bytes = [int64]$d.Size
-    used_bytes = $volUsed
-    volume_total_bytes = $volTotal
-    usage_pct = $usagePct
-    temp_c = $temp
-    lifespan_pct = $lifespan
-    health_status = "$($d.HealthStatus)"
-    power_on_hours = $poh
-    io_errors = $errs
-    read_bps = $rBps
-    write_bps = $wBps
-    busy_pct = $busy
-  }
-}
-$out | ConvertTo-Json -Compress -Depth 4
-"#;
-        let Ok(out) = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        else {
-            return Vec::new();
+        // 1) Static internal disk topology & drive-letter mounts: probe ONCE at startup + every 30m (skip during gaming!).
+        const TOPO_TTL: Duration = Duration::from_secs(1800);
+        let need_topo = match &self.win_static_drives {
+            None => true,
+            Some((at, _)) => at.elapsed() >= TOPO_TTL && !self.is_gaming_active(),
         };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if need_topo {
+            let fresh = probe_windows_static_drives();
+            self.win_static_drives = Some((Instant::now(), fresh));
+        }
+        let static_drives = self
+            .win_static_drives
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if static_drives.is_empty() {
             return Vec::new();
         }
-        let mut drives: Vec<StorageDriveTelemetry> = match serde_json::from_str::<Value>(trimmed) {
-            Ok(Value::Array(arr)) => arr
-                .into_iter()
-                .filter_map(|v| serde_json::from_value::<StorageDriveTelemetry>(v).ok())
-                .collect(),
-            Ok(obj @ Value::Object(_)) => {
-                serde_json::from_value::<StorageDriveTelemetry>(obj)
-                    .map(|d| vec![d])
-                    .unwrap_or_default()
-            }
-            _ => Vec::new(),
-        };
 
-        // Enrich every internal drive with native Win32 NVMe Health Log / StorageTemperature / ATA SMART IOCTLs
-        // so thermal & lifespan work on all consumer & enterprise NVMe/SATA SSDs & HDDs even when WMI returns null.
-        for d in &mut drives {
-            let is_nvme = d.interface.eq_ignore_ascii_case("nvme")
-                || d.kind.to_ascii_lowercase().contains("nvme");
-            let native = crate::smart::read_windows_drive_smart(&d.id, is_nvme);
-            if let Some(t) = native.temp_c {
-                d.temp_c = Some(round1(t));
-            }
-            if let Some(l) = native.lifespan_pct {
-                d.lifespan_pct = Some(round1(l));
-            }
-            if d.power_on_hours.is_none() {
-                d.power_on_hours = native.power_on_hours;
-            }
-            if d.io_errors.is_none() {
-                d.io_errors = native.io_errors;
-            }
-            if let Some(hs) = native.health_status {
-                if d.health_status.is_empty()
-                    || d.health_status.eq_ignore_ascii_case("unknown")
-                    || hs != "Healthy"
-                {
-                    d.health_status = hs;
+        // 2) Live per-disk Read/Write/Busy via native in-process Win32 PDH (zero PowerShell!)
+        if !self.win_disk_pdh_attempted {
+            self.win_disk_pdh_attempted = true;
+            self.win_disk_pdh = win_disk_pdh::DiskPdhQuery::open();
+        }
+        let perf_map = self
+            .win_disk_pdh
+            .as_mut()
+            .map(|q| q.sample())
+            .unwrap_or_default();
+
+        // 3) Native Win32 SMART thermal/lifespan IOCTLs (every 120s; skipped while gaming so SSD queues never stall!)
+        const SMART_TTL: Duration = Duration::from_secs(120);
+        let gaming = self.is_gaming_active();
+
+        let mut out = Vec::with_capacity(static_drives.len());
+        for sd in static_drives {
+            // Live volume used/total via native Win32 GetDiskFreeSpaceExW (< 0.05 ms, zero PowerShell!)
+            let mut vol_total = 0u64;
+            let mut vol_used = 0u64;
+            for m in &sd.mounts {
+                if let Some((used, total)) = win_disk_pdh::volume_space(m) {
+                    vol_total = vol_total.saturating_add(total);
+                    vol_used = vol_used.saturating_add(used);
                 }
             }
+            let usage_pct = if vol_total > 0 {
+                Some(round1((vol_used as f64 * 100.0) / vol_total as f64))
+            } else {
+                None
+            };
+
+            let smart = if let Some((at, ref cached)) = self.win_smart_cache.get(&sd.id) {
+                if at.elapsed() < SMART_TTL || gaming {
+                    cached.clone()
+                } else {
+                    let is_nvme = sd.interface.eq_ignore_ascii_case("nvme")
+                        || sd.kind.to_ascii_lowercase().contains("nvme");
+                    let fresh = crate::smart::read_windows_drive_smart(&sd.id, is_nvme);
+                    self.win_smart_cache
+                        .insert(sd.id.clone(), (Instant::now(), fresh.clone()));
+                    fresh
+                }
+            } else if !gaming {
+                let is_nvme = sd.interface.eq_ignore_ascii_case("nvme")
+                    || sd.kind.to_ascii_lowercase().contains("nvme");
+                let fresh = crate::smart::read_windows_drive_smart(&sd.id, is_nvme);
+                self.win_smart_cache
+                    .insert(sd.id.clone(), (Instant::now(), fresh.clone()));
+                fresh
+            } else {
+                crate::smart::DriveSmart::default()
+            };
+
+            let health_status = match smart.health_status {
+                Some(hs)
+                    if sd.health_status.is_empty()
+                        || sd.health_status.eq_ignore_ascii_case("unknown")
+                        || hs != "Healthy" =>
+                {
+                    hs
+                }
+                _ => sd.health_status.clone(),
+            };
+
+            let (read_bps, write_bps, busy_pct) = perf_map
+                .get(&sd.id)
+                .map(|&(r, w, b)| (Some(round1(r)), Some(round1(w)), Some(round1(b))))
+                .unwrap_or((None, None, None));
+
+            out.push(StorageDriveTelemetry {
+                id: sd.id,
+                model: sd.model,
+                kind: sd.kind,
+                interface: sd.interface,
+                mounts: sd.mounts,
+                total_bytes: sd.total_bytes,
+                used_bytes: vol_used,
+                volume_total_bytes: vol_total,
+                usage_pct,
+                temp_c: smart.temp_c.map(round1),
+                lifespan_pct: smart.lifespan_pct.map(round1),
+                health_status,
+                power_on_hours: smart.power_on_hours,
+                io_errors: smart.io_errors,
+                read_bps,
+                write_bps,
+                busy_pct,
+            });
         }
-        drives
+        out
     }
 
     #[cfg(target_os = "linux")]
@@ -808,12 +859,84 @@ fn read_battery() -> BatterySample {
 }
 
 #[cfg(windows)]
-fn read_battery() -> BatterySample {
+impl Collector {
+    /// Native Win32 `GetSystemPowerStatus` battery reader (< 0.01 ms, zero RAM, zero PowerShell on desktops!).
+    /// Only queries static laptop battery design health / cycle count once every 6 hours if a physical battery exists.
+    fn read_windows_battery_native(&mut self) -> BatterySample {
+        #[repr(C)]
+        struct SystemPowerStatus {
+            ac_line_status: u8,
+            battery_flag: u8,
+            battery_life_percent: u8,
+            system_status_flag: u8,
+            battery_life_time: u32,
+            battery_full_life_time: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+        }
+
+        let mut st = SystemPowerStatus {
+            ac_line_status: 255,
+            battery_flag: 128,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: u32::MAX,
+            battery_full_life_time: u32::MAX,
+        };
+        if unsafe { GetSystemPowerStatus(&mut st) } == 0 {
+            return BatterySample::default();
+        }
+        // Bit 7 (128) = No system battery (desktop PC / server) -> return immediately with ZERO PowerShell!
+        if (st.battery_flag & 128) != 0 || st.battery_flag == 255 {
+            return BatterySample::default();
+        }
+        let pct = if st.battery_life_percent <= 100 {
+            Some(st.battery_life_percent as f64)
+        } else {
+            None
+        };
+        let state = if (st.battery_flag & 8) != 0 {
+            Some("charging".to_string())
+        } else if st.ac_line_status == 1 {
+            Some(if st.battery_life_percent >= 99 { "full" } else { "ac" }.to_string())
+        } else if st.ac_line_status == 0 {
+            Some("discharging".to_string())
+        } else {
+            None
+        };
+
+        // Laptop only: query static design capacity & cycle count at most once every 6 hours
+        const STATIC_TTL: Duration = Duration::from_secs(6 * 3600);
+        let (health_pct, cycles) = if let Some((at, h, c)) = self.win_battery_static {
+            if at.elapsed() < STATIC_TTL {
+                (h, c)
+            } else {
+                let (h2, c2) = query_windows_laptop_battery_health();
+                self.win_battery_static = Some((Instant::now(), h2, c2));
+                (h2, c2)
+            }
+        } else {
+            let (h2, c2) = query_windows_laptop_battery_health();
+            self.win_battery_static = Some((Instant::now(), h2, c2));
+            (h2, c2)
+        };
+
+        BatterySample {
+            pct,
+            health_pct,
+            cycles,
+            state,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_laptop_battery_health() -> (Option<f64>, Option<i32>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = r#"
-$b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $b) { exit 0 }
 $static = Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1
 $full = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
 $cyc = Get-CimInstance -Namespace root/wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -821,28 +944,354 @@ $health = $null
 if ($static -and $full -and $static.DesignedCapacity -gt 0) {
   $health = [math]::Round(($full.FullChargedCapacity / $static.DesignedCapacity) * 100, 1)
 }
-$state = switch ($b.BatteryStatus) { 2 { 'charging' } 3 { 'full' } 1 { 'discharging' } default { 'ac' } }
-@{ pct = $b.EstimatedChargeRemaining; health_pct = $health; cycles = ($cyc.CycleCount); state = $state } | ConvertTo-Json -Compress
+@{ health_pct = $health; cycles = ($cyc.CycleCount) } | ConvertTo-Json -Compress
 "#;
     let Ok(out) = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
-        return BatterySample::default();
+        return (None, None);
     };
-    if !out.status.success() {
-        return BatterySample::default();
-    }
     let text = String::from_utf8_lossy(&out.stdout);
     let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
-        return BatterySample::default();
+        return (None, None);
     };
-    BatterySample {
-        pct: v.get("pct").and_then(|x| x.as_f64()),
-        health_pct: v.get("health_pct").and_then(|x| x.as_f64()).map(|h| h.clamp(0.0, 100.0)),
-        cycles: v.get("cycles").and_then(|x| x.as_i64()).map(|c| c as i32).filter(|&c| c > 0),
-        state: v.get("state").and_then(|x| x.as_str()).map(|s| s.to_string()),
+    let health_pct = v
+        .get("health_pct")
+        .and_then(|x| x.as_f64())
+        .map(|h| h.clamp(0.0, 100.0));
+    let cycles = v
+        .get("cycles")
+        .and_then(|x| x.as_i64())
+        .map(|c| c as i32)
+        .filter(|&c| c > 0);
+    (health_pct, cycles)
+}
+
+#[cfg(windows)]
+fn probe_windows_static_drives() -> Vec<WinStaticDrive> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Static motherboard-attached disk topology ONLY (excludes USB/SD/Virtual; NEVER calls Get-StorageReliabilityCounter).
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$excluded = @('USB','SD','MMC','FileBackedVirtual','Virtual','Unknown','Spaces','0','7','12','13','14','15','16')
+$disks = @(Get-PhysicalDisk 2>$null | Where-Object {
+  $bt = "$($_.BusType)"
+  $bt -and ($excluded -notcontains $bt) -and ($bt -notmatch 'USB|Virtual|SD|MMC')
+})
+$out = @()
+foreach ($d in $disks) {
+  $id = "$($d.DeviceId)"
+  $bt = "$($d.BusType)"
+  if ($bt -eq '17') { $bt = 'NVMe' }
+  elseif ($bt -eq '11') { $bt = 'SATA' }
+  elseif ($bt -eq '8') { $bt = 'RAID' }
+  elseif ($bt -eq '10') { $bt = 'SAS' }
+  $mt = "$($d.MediaType)"
+  $kind = if ($bt -eq 'NVMe') { 'M.2 NVMe' } elseif ($mt -eq 'SSD' -or $mt -eq '4') { 'SSD' } elseif ($mt -eq 'HDD' -or $mt -eq '3') { 'HDD' } else { 'Drive' }
+  $mounts = @()
+  try {
+    $vols = @(Get-Disk -Number ([int]$id) 2>$null | Get-Partition 2>$null | Get-Volume 2>$null)
+    foreach ($v in $vols) {
+      if ($v.DriveLetter) {
+        $dl = "$($v.DriveLetter):"
+        if ($mounts -notcontains $dl) { $mounts += $dl }
+      }
+    }
+  } catch {}
+  $out += @{
+    id = $id
+    model = "$($d.FriendlyName)".Trim()
+    kind = $kind
+    interface = $bt
+    mounts = $mounts
+    total_bytes = [int64]$d.Size
+    health_status = "$($d.HealthStatus)"
+  }
+}
+$out | ConvertTo-Json -Compress -Depth 3
+"#;
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let parsed: Vec<Value> = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Array(arr)) => arr,
+        Ok(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    };
+    parsed
+        .into_iter()
+        .filter_map(|v| {
+            let id = v.get("id")?.as_str()?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let model = v
+                .get("model")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Internal Drive")
+                .trim()
+                .to_string();
+            let kind = v
+                .get("kind")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Drive")
+                .to_string();
+            let interface = v
+                .get("interface")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mounts = v
+                .get("mounts")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let total_bytes = v.get("total_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+            let health_status = v
+                .get("health_status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Healthy")
+                .to_string();
+            Some(WinStaticDrive {
+                id,
+                model,
+                kind,
+                interface,
+                mounts,
+                total_bytes,
+                health_status,
+            })
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+mod win_disk_pdh {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+    #[repr(C)]
+    struct PdhFmtCountervalueDouble {
+        c_status: u32,
+        double_value: f64,
+    }
+
+    #[repr(C)]
+    struct PdhFmtCountervalueItemDoubleW {
+        sz_name: *mut u16,
+        fmt_value: PdhFmtCountervalueDouble,
+    }
+
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(
+            sz_data_source: *const u16,
+            dw_user_data: usize,
+            ph_query: *mut *mut c_void,
+        ) -> u32;
+        fn PdhAddEnglishCounterW(
+            h_query: *mut c_void,
+            sz_full_counter_path: *const u16,
+            dw_user_data: usize,
+            ph_counter: *mut *mut c_void,
+        ) -> u32;
+        fn PdhCollectQueryData(h_query: *mut c_void) -> u32;
+        fn PdhGetFormattedCounterArrayW(
+            h_counter: *mut c_void,
+            dw_format: u32,
+            lpdw_buffer_size: *mut u32,
+            lpdw_item_count: *mut u32,
+            item_buffer: *mut PdhFmtCountervalueItemDoubleW,
+        ) -> u32;
+        fn PdhCloseQuery(h_query: *mut c_void) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Native Win32 `GetDiskFreeSpaceExW` volume usage (`(used_bytes, total_bytes)`).
+    pub fn volume_space(drive_letter: &str) -> Option<(u64, u64)> {
+        let trimmed = drive_letter.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = if trimmed.ends_with('\\') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}\\")
+        };
+        let wide = to_wide(&path);
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 && total > 0 {
+            Some((total.saturating_sub(free), total))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *mut u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 && len < 256 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+
+    fn read_array(counter: *mut c_void) -> Vec<(String, f64)> {
+        if counter.is_null() {
+            return Vec::new();
+        }
+        let mut buf_size: u32 = 0;
+        let mut item_count: u32 = 0;
+        let rc = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != PDH_MORE_DATA || buf_size == 0 || item_count == 0 || buf_size > 2 * 1024 * 1024 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; buf_size as usize];
+        let rc2 = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                buf.as_mut_ptr() as *mut PdhFmtCountervalueItemDoubleW,
+            )
+        };
+        if rc2 != 0 {
+            return Vec::new();
+        }
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr() as *const PdhFmtCountervalueItemDoubleW,
+                item_count as usize,
+            )
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            if it.fmt_value.c_status == 0 && it.fmt_value.double_value.is_finite() {
+                let name = unsafe { wide_ptr_to_string(it.sz_name) };
+                out.push((name, it.fmt_value.double_value));
+            }
+        }
+        out
+    }
+
+    pub struct DiskPdhQuery {
+        query: *mut c_void,
+        read_c: *mut c_void,
+        write_c: *mut c_void,
+        busy_c: *mut c_void,
+    }
+
+    unsafe impl Send for DiskPdhQuery {}
+
+    impl Drop for DiskPdhQuery {
+        fn drop(&mut self) {
+            if !self.query.is_null() {
+                unsafe {
+                    PdhCloseQuery(self.query);
+                }
+            }
+        }
+    }
+
+    impl DiskPdhQuery {
+        pub fn open() -> Option<Self> {
+            let mut query: *mut c_void = std::ptr::null_mut();
+            if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 || query.is_null() {
+                return None;
+            }
+            let mut read_c: *mut c_void = std::ptr::null_mut();
+            let mut write_c: *mut c_void = std::ptr::null_mut();
+            let mut busy_c: *mut c_void = std::ptr::null_mut();
+            let p_r = to_wide(r"\PhysicalDisk(*)\Disk Read Bytes/sec");
+            let p_w = to_wide(r"\PhysicalDisk(*)\Disk Write Bytes/sec");
+            let p_b = to_wide(r"\PhysicalDisk(*)\% Disk Time");
+            unsafe {
+                let _ = PdhAddEnglishCounterW(query, p_r.as_ptr(), 0, &mut read_c);
+                let _ = PdhAddEnglishCounterW(query, p_w.as_ptr(), 0, &mut write_c);
+                let _ = PdhAddEnglishCounterW(query, p_b.as_ptr(), 0, &mut busy_c);
+                let _ = PdhCollectQueryData(query);
+            }
+            Some(Self {
+                query,
+                read_c,
+                write_c,
+                busy_c,
+            })
+        }
+
+        /// Returns map of physical disk index ("0", "1", ...) -> (read_bps, write_bps, busy_pct).
+        pub fn sample(&mut self) -> HashMap<String, (f64, f64, f64)> {
+            let mut map: HashMap<String, (f64, f64, f64)> = HashMap::new();
+            if unsafe { PdhCollectQueryData(self.query) } != 0 {
+                return map;
+            }
+            let disk_id = |name: &str| -> Option<String> {
+                let tok = name.split_whitespace().next()?;
+                if tok.bytes().all(|b| b.is_ascii_digit()) {
+                    Some(tok.to_string())
+                } else {
+                    None
+                }
+            };
+            for (n, v) in read_array(self.read_c) {
+                if let Some(id) = disk_id(&n) {
+                    map.entry(id).or_insert((0.0, 0.0, 0.0)).0 = v.max(0.0);
+                }
+            }
+            for (n, v) in read_array(self.write_c) {
+                if let Some(id) = disk_id(&n) {
+                    map.entry(id).or_insert((0.0, 0.0, 0.0)).1 = v.max(0.0);
+                }
+            }
+            for (n, v) in read_array(self.busy_c) {
+                if let Some(id) = disk_id(&n) {
+                    map.entry(id).or_insert((0.0, 0.0, 0.0)).2 = v.clamp(0.0, 100.0);
+                }
+            }
+            map
+        }
     }
 }
 
@@ -1718,19 +2167,6 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn read_fps(path: Option<&str>) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let Some(path) = path.filter(|p| !p.is_empty()) else {
-        return (None, None, None);
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (None, None, None);
-    };
-    match serde_json::from_str::<FpsOverlay>(&text) {
-        Ok(f) => (f.avg, f.max, f.low1),
-        Err(_) => (None, None, None),
-    }
-}
-
 fn is_gpu_label(label: &str) -> bool {
     label.contains("gpu")
         || label.contains("nvidia")
@@ -1881,9 +2317,9 @@ fn thermal_zone_temp() -> Option<f64> {
 #[cfg(windows)]
 impl Collector {
     fn windows_wmi_temp(&mut self) -> Option<f64> {
-        const TTL: Duration = Duration::from_secs(15);
+        const TTL: Duration = Duration::from_secs(300);
         if let Some((at, value)) = self.wmi_temp {
-            if at.elapsed() < TTL {
+            if at.elapsed() < TTL || self.is_gaming_active() {
                 return value;
             }
         }
@@ -2117,7 +2553,9 @@ fn probe_linux_smart(dev_name: &str) -> LinuxSmartInfo {
                     .pointer("/ata_smart_attributes/table")
                     .and_then(|x| x.as_array())
                 {
-                    let mut bad = 0u64;
+                    let mut active_bad = 0u64;
+                    let mut realloc = 0u64;
+                    let mut realloc_norm: Option<f64> = None;
                     let mut saw_bad_attr = false;
                     for attr in attrs {
                         let id = attr.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -2129,29 +2567,43 @@ fn probe_linux_smart(dev_name: &str) -> LinuxSmartInfo {
                                 }
                             }
                         }
-                        if matches!(id, 5 | 187 | 197 | 198) {
+                        if id == 5 {
                             saw_bad_attr = true;
-                            bad = bad.saturating_add(
-                                attr.pointer("/raw/value").and_then(|x| x.as_u64()).unwrap_or(0),
-                            );
+                            realloc = attr.pointer("/raw/value").and_then(|x| x.as_u64()).unwrap_or(0);
+                            if let Some(v) = attr.get("value").and_then(|x| x.as_f64()) {
+                                if (1.0..=100.0).contains(&v) {
+                                    realloc_norm = Some(v);
+                                }
+                            }
+                        } else if matches!(id, 197 | 198) {
+                            saw_bad_attr = true;
+                            let raw = attr.pointer("/raw/value").and_then(|x| x.as_u64()).unwrap_or(0);
+                            if raw != 0xFFFF {
+                                active_bad = active_bad.saturating_add(raw);
+                            }
                         }
                     }
                     if saw_bad_attr {
-                        hdd_bad_sectors = Some(bad);
+                        hdd_bad_sectors = Some(active_bad);
+                        if lifespan_pct.is_none() {
+                            let spare = if realloc == 0 {
+                                100.0
+                            } else {
+                                realloc_norm.unwrap_or_else(|| (100.0 - (realloc as f64 * 0.5)).max(25.0))
+                            };
+                            let pen = if active_bad == 0 {
+                                0.0
+                            } else if active_bad <= 5 {
+                                active_bad as f64 * 4.0
+                            } else {
+                                20.0 + ((active_bad - 5).min(75) as f64)
+                            };
+                            lifespan_pct = Some((spare - pen).clamp(5.0, 100.0));
+                        }
                     }
                 }
             }
-            if lifespan_pct.is_none() {
-                if let Some(bad) = hdd_bad_sectors {
-                    lifespan_pct = Some(if bad == 0 {
-                        100.0
-                    } else if bad <= 5 {
-                        100.0 - (bad as f64 * 5.0)
-                    } else {
-                        (75.0 - ((bad - 5).min(70) as f64)).max(5.0)
-                    });
-                }
-            }
+            let _ = &hdd_bad_sectors;
             let health_status = match passed {
                 Some(true) => "Healthy".into(),
                 Some(false) => "Unhealthy".into(),

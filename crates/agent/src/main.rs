@@ -1,6 +1,7 @@
 mod client;
 mod collector;
 mod config;
+mod fps;
 mod gpu;
 mod logs;
 #[cfg(windows)]
@@ -315,6 +316,8 @@ fn init_logging(state_dir: &std::path::Path) {
 }
 
 async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> Result<()> {
+    // Run at BELOW_NORMAL priority on Windows so background monitoring never competes with games or foreground apps.
+    set_low_background_priority();
     std::fs::create_dir_all(&cfg.state_dir)?;
     let mut client = client::ApiClient::new(
         &cfg.server_url,
@@ -439,12 +442,18 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
             next_metrics = now + Duration::from_secs(cfg.interval_secs.clamp(5, 3600));
         }
         if now >= next_inventory {
-            current_inventory = Some(collector.collect_inventory());
-            current_location = match collector.collect_location() {
-                Some(loc) => Some(loc),
-                None => collector::collect_wan_ip_location().await,
-            };
-            next_inventory = now + Duration::from_secs(1800); // sync hardware inventory & GPS every 30m
+            if collector.is_gaming_active() {
+                // Defer periodic 30-min inventory/location probes while a game is actively running
+                // so nothing ever causes a frame hitch during gameplay.
+                next_inventory = now + Duration::from_secs(300);
+            } else {
+                current_inventory = Some(collector.collect_inventory());
+                current_location = match collector.collect_location() {
+                    Some(loc) => Some(loc),
+                    None => collector::collect_wan_ip_location().await,
+                };
+                next_inventory = now + Duration::from_secs(1800); // sync hardware inventory & GPS every 30m
+            }
         }
         if now >= next_logs {
             for item in log_collector.collect() {
@@ -616,6 +625,23 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
+
+#[cfg(windows)]
+fn set_low_background_priority() {
+    use std::ffi::c_void;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
+    }
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_low_background_priority() {}
 
 #[cfg(windows)]
 fn sync_windows_uninstall_version() {

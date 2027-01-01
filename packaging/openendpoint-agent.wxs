@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="OpenEndpoint Agent"
+    Language="1033"
+    Version="$(var.Version)"
+    Manufacturer="OpenEndpoint"
+    UpgradeCode="9F3E7A21-4B8C-4D9E-A512-7C8F6E3D2A10">
+
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perMachine"
+      Description="OpenEndpoint IT Security Endpoint Agent ($(var.Version))"
+      Manufacturer="OpenEndpoint" />
+
+    <MajorUpgrade
+      DowngradeErrorMessage="A newer version of OpenEndpoint Agent is already installed." />
+
+    <Media Id="1" Cabinet="openendpoint.cab" EmbedCab="yes" />
+
+    <Icon Id="OpenEndpointIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="OpenEndpointIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/calz-openslops/openendpoint" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="OpenEndpoint">
+          <Component Id="AgentBinary" Guid="3B1E4C90-8A2D-4F15-B6E7-1D2C3E4F5A6B" Win64="yes">
+            <File
+              Id="OpenEndpointAgentExe"
+              Name="openendpoint-agent.exe"
+              DiskId="1"
+              Source="$(var.AgentExe)"
+              KeyPath="yes" />
+          </Component>
+          <Component Id="AgentIconFile" Guid="7D8E9F10-2A3B-4C5D-8E9F-0A1B2C3D4E5F" Win64="yes">
+            <File
+              Id="OpenEndpointIconFile"
+              Name="openendpoint.ico"
+              DiskId="1"
+              Source="$(var.IconPath)"
+              KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="OpenEndpoint">
+          <Component Id="StartMenuShortcut" Guid="2C3D4E5F-6A7B-4890-9ABC-DEF012345678" Win64="yes">
+            <Shortcut
+              Id="OpenEndpointUiShortcut"
+              Name="OpenEndpoint Agent"
+              Description="OpenEndpoint Agent Status &amp; Updater"
+              Target="[INSTALLDIR]openendpoint-agent.exe"
+              Arguments="ui"
+              WorkingDirectory="INSTALLDIR"
+              Icon="OpenEndpointIcon.ico" />
+            <RemoveFolder Id="CleanStartMenuFolder" On="uninstall" />
+            <RegistryValue
+              Root="HKCU"
+              Key="Software\OpenEndpoint\Agent"
+              Name="installed"
+              Type="integer"
+              Value="1"
+              KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="MainFeature" Title="OpenEndpoint Agent" Level="1">
+      <ComponentRef Id="AgentBinary" />
+      <ComponentRef Id="AgentIconFile" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <!-- Optional enterprise silent enroll when SERVER_URL and ENROLL_KEY properties are supplied via msiexec -->
+    <CustomAction
+      Id="EnrollAgent"
+      FileKey="OpenEndpointAgentExe"
+      ExeCommand='enroll --server "[SERVER_URL]" --key "[ENROLL_KEY]"'
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- Register & start OpenEndpointAgent SYSTEM scheduled task -->
+    <CustomAction
+      Id="InstallAgentService"
+      FileKey="OpenEndpointAgentExe"
+      ExeCommand="install-service"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- Cleanly remove scheduled task on full uninstall (not during upgrades) -->
+    <CustomAction
+      Id="UninstallAgentService"
+      FileKey="OpenEndpointAgentExe"
+      ExeCommand="uninstall-service"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="EnrollAgent" After="InstallFiles">NOT Installed AND SERVER_URL AND ENROLL_KEY</Custom>
+      <Custom Action="InstallAgentService" After="EnrollAgent">NOT REMOVE AND ((SERVER_URL AND ENROLL_KEY) OR UPGRADINGPRODUCTCODE)</Custom>
+      <Custom Action="UninstallAgentService" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

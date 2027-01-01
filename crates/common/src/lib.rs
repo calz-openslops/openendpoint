@@ -183,6 +183,36 @@ pub struct StorageDriveTelemetry {
     pub busy_pct: Option<f64>,
 }
 
+/// Live per-GPU telemetry (auto-detects GPU 0 integrated Intel/AMD onboard GPUs and discrete GPUs).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GpuDeviceTelemetry {
+    /// 0-based GPU index (GPU 0, GPU 1, ...)
+    pub index: u32,
+    /// Adapter name (e.g. "Intel(R) UHD Graphics 770", "NVIDIA GeForce RTX 4080")
+    pub name: String,
+    /// "Integrated" | "Discrete"
+    #[serde(default)]
+    pub kind: String,
+    /// "Intel" | "AMD" | "NVIDIA" | "Other"
+    #[serde(default)]
+    pub vendor: String,
+    /// Live utilization percentage (0..100)
+    #[serde(default)]
+    pub pct: Option<f64>,
+    /// Live GPU temperature in Celsius (when sensor available)
+    #[serde(default)]
+    pub temp_c: Option<f64>,
+    /// Live GPU power draw in Watts (when hardware sensor available)
+    #[serde(default)]
+    pub power_w: Option<f64>,
+    /// Used VRAM in bytes (when available)
+    #[serde(default)]
+    pub vram_used_bytes: Option<u64>,
+    /// Total VRAM in bytes (when available)
+    #[serde(default)]
+    pub vram_total_bytes: Option<u64>,
+}
+
 /// Optional device geolocation reported by an agent (built-in Windows/Linux GPS or Wi-Fi Location Services).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceLocation {

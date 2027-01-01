@@ -95,7 +95,13 @@ pub fn parse_ata_smart_data(buf: &[u8]) -> DriveSmart {
     let mut ssd_life_primary: Option<(u8, f64)> = None; // (priority, pct)
     let mut reserved_space_232: Option<f64> = None;
     let mut power_on_hours: Option<u64> = None;
-    let mut bad_sectors: u64 = 0;
+    // Separate true active unreadable sectors (197 Current Pending + 198 Offline Uncorrectable)
+    // from already-remapped spare sectors (5 Reallocated_Sector_Ct).
+    // Note: Attribute 187 (Reported_Uncorrect) is intentionally excluded from active I/O errors
+    // because Seagate/Dell OEM HDDs accumulate historical ECC counts there even when healthy.
+    let mut active_bad_sectors: u64 = 0;
+    let mut reallocated_sectors: u64 = 0;
+    let mut reallocated_norm: Option<u8> = None;
     let mut saw_any_attr = false;
     let mut saw_health_attr = false;
 
@@ -163,10 +169,22 @@ pub fn parse_ata_smart_data(buf: &[u8]) -> DriveSmart {
                     power_on_hours = Some(h);
                 }
             }
-            // Bad / pending / uncorrectable sectors (vital for SATA HDD & SSD health)
-            5 | 187 | 197 | 198 => {
+            // 5: Reallocated_Sector_Ct (sectors already remapped onto healthy spare area)
+            5 => {
                 saw_health_attr = true;
-                bad_sectors = bad_sectors.saturating_add(raw_u16 as u64);
+                if raw_u16 != 0xFFFF {
+                    reallocated_sectors = raw_u16 as u64;
+                }
+                if (1..=100).contains(&current_val) {
+                    reallocated_norm = Some(current_val);
+                }
+            }
+            // 197: Current_Pending_Sector, 198: Offline_Uncorrectable (real active bad sectors)
+            197 | 198 => {
+                saw_health_attr = true;
+                if raw_u16 != 0xFFFF {
+                    active_bad_sectors = active_bad_sectors.saturating_add(raw_u16 as u64);
+                }
             }
             _ => {}
         }
@@ -181,24 +199,38 @@ pub fn parse_ata_smart_data(buf: &[u8]) -> DriveSmart {
         .map(|(_, v)| v)
         .or(reserved_space_232)
         .or_else(|| {
-            // For SATA HDDs without SSD flash-wear attributes, derive health % from SMART bad sectors.
+            // For SATA HDDs without SSD flash-wear attributes, derive health % gently from
+            // active unreadable sectors + manufacturer-normalized spare sector health (ID 5).
             if saw_health_attr {
-                let score = if bad_sectors == 0 {
+                let spare_score = if reallocated_sectors == 0 {
                     100.0
-                } else if bad_sectors <= 5 {
-                    100.0 - (bad_sectors as f64 * 5.0)
+                } else if let Some(norm) = reallocated_norm {
+                    norm as f64
                 } else {
-                    (75.0 - ((bad_sectors - 5).min(70) as f64)).max(5.0)
+                    (100.0 - (reallocated_sectors as f64 * 0.5)).max(25.0)
                 };
-                Some(score)
+                let penalty = if active_bad_sectors == 0 {
+                    0.0
+                } else if active_bad_sectors <= 5 {
+                    active_bad_sectors as f64 * 4.0
+                } else {
+                    20.0 + ((active_bad_sectors - 5).min(75) as f64)
+                };
+                Some((spare_score - penalty).clamp(5.0, 100.0))
             } else {
                 None
             }
         });
 
-    let health_status = if bad_sectors >= 20 || lifespan_pct.map(|l| l <= 10.0).unwrap_or(false) {
+    let health_status = if active_bad_sectors >= 20
+        || reallocated_sectors >= 100
+        || lifespan_pct.map(|l| l <= 10.0).unwrap_or(false)
+    {
         Some("Unhealthy".into())
-    } else if bad_sectors > 0 || lifespan_pct.map(|l| l <= 25.0).unwrap_or(false) {
+    } else if active_bad_sectors > 0
+        || reallocated_sectors >= 32
+        || lifespan_pct.map(|l| l <= 30.0).unwrap_or(false)
+    {
         Some("Warning".into())
     } else {
         Some("Healthy".into())
@@ -209,7 +241,11 @@ pub fn parse_ata_smart_data(buf: &[u8]) -> DriveSmart {
         lifespan_pct,
         health_status,
         power_on_hours,
-        io_errors: if saw_health_attr { Some(bad_sectors) } else { None },
+        io_errors: if saw_health_attr {
+            Some(active_bad_sectors)
+        } else {
+            None
+        },
     }
 }
 
@@ -694,14 +730,18 @@ mod tests {
         assert_eq!(s.io_errors, Some(0));
         assert_eq!(s.health_status.as_deref(), Some("Healthy"));
 
-        // Mechanical HDD (no attr 231/233, only temp 194 = 35C & attr 5 = 0 bad sectors -> 100% health)
+        // Mechanical HDD with historical attr 187 = 18 (Reported_Uncorrect) and 0 active bad sectors -> 100% Healthy, 0 I/O errors
         let mut hdd = [0u8; 512];
         hdd[2] = 5;
-        hdd[14] = 194;
-        hdd[14 + 5] = 35;
+        hdd[2 + 3] = 100;
+        hdd[14] = 187;
+        hdd[14 + 5..14 + 7].copy_from_slice(&18u16.to_le_bytes());
+        hdd[26] = 194;
+        hdd[26 + 5] = 35;
         let h = parse_ata_smart_data(&hdd);
         assert_eq!(h.temp_c, Some(35.0));
         assert_eq!(h.lifespan_pct, Some(100.0));
+        assert_eq!(h.io_errors, Some(0));
         assert_eq!(h.health_status.as_deref(), Some("Healthy"));
     }
 }

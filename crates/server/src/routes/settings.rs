@@ -2,7 +2,7 @@ use crate::auth::{require_admin, Claims};
 use crate::error::{ApiResult, AppError};
 use crate::routes::agents::audit;
 use crate::state::{get_setting, set_setting, SharedState};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -273,4 +273,49 @@ pub async fn test_public_url(
             "error": format!("Connection failed: {e}"),
         }))),
     }
+}
+
+#[derive(Deserialize)]
+pub struct ServerLogsQuery {
+    pub level: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub async fn get_server_logs(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Query(query): Query<ServerLogsQuery>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+    let snap = state.logs.query(
+        query.level.as_deref(),
+        query.q.as_deref(),
+        query.limit.unwrap_or(500),
+    );
+    let redis_status = state.cache.health_status().await;
+    Ok(Json(json!({
+        "entries": snap.entries,
+        "buffered": snap.buffered,
+        "capacity": snap.capacity,
+        "total_captured": snap.total_captured,
+        "counts": {
+            "error": snap.error_count,
+            "warn": snap.warn_count,
+            "info": snap.info_count,
+        },
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.started.elapsed().as_secs(),
+        "redis": redis_status,
+    })))
+}
+
+pub async fn clear_server_logs(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+) -> ApiResult<Value> {
+    require_admin(&claims)?;
+    state.logs.clear();
+    tracing::info!(user = %claims.username, "server log buffer cleared by admin");
+    Ok(Json(json!({ "ok": true })))
 }

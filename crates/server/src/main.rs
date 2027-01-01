@@ -2,6 +2,7 @@ mod alerts;
 mod auth;
 mod cache;
 mod error;
+mod log_buffer;
 mod routes;
 mod state;
 mod totp;
@@ -26,12 +27,18 @@ use tower_http::trace::TraceLayer;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "openendpoint_server=info,tower_http=warn,sqlx=warn".into()),
-        )
-        .init();
+    let log_buffer = log_buffer::ServerLogBuffer::new();
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "openendpoint_server=info,tower_http=warn,sqlx=warn".into());
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer())
+            .with(log_buffer::RingBufferLayer::new(log_buffer.clone()))
+            .init();
+    }
 
     let data_dir = PathBuf::from(
         std::env::var("OPENENDPOINT_DATA_DIR").unwrap_or_else(|_| "./data".into()),
@@ -75,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
         web_dir: web_dir.clone(),
         http,
         tx,
+        logs: log_buffer,
         started: std::time::Instant::now(),
     });
 
@@ -234,6 +242,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/settings/enrollment-key/rotate",
             post(routes::settings::rotate_enrollment),
+        )
+        .route(
+            "/settings/logs",
+            get(routes::settings::get_server_logs).delete(routes::settings::clear_server_logs),
         )
         .route(
             "/versions",

@@ -1,4 +1,5 @@
 use crate::cache::RedisCache;
+use crate::log_buffer::ServerLogBuffer;
 use sqlx::PgPool;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +14,7 @@ pub struct AppState {
     pub web_dir: PathBuf,
     pub http: reqwest::Client,
     pub tx: broadcast::Sender<String>,
+    pub logs: ServerLogBuffer,
     pub started: Instant,
 }
 
