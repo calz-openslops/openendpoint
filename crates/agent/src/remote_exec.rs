@@ -64,6 +64,7 @@ pub async fn run_remote_task(client: &ApiClient, state_dir: &Path, task: AgentRe
     info!(id = %task.id, kind = %task.kind, "executing remote admin action");
     let (ok, output) = match task.kind.as_str() {
         "powershell" | "shell" => run_admin_shell(&task.command).await,
+        "quick_fix" => run_quick_fix(&task.command).await,
         "lock" => run_lock().await,
         "reboot" => run_reboot().await,
         "isolate" => apply_network_isolation(client, state_dir).await,
@@ -511,10 +512,11 @@ fn parse_server_endpoint(base_url: &str) -> Option<(String, u16, bool)> {
 /// except the OpenEndpoint server channel (supports both HTTPS domains/Cloudflare and HTTP LAN IPs).
 /// Immediately runs a live `/api/health` self-test and automatically rolls back if connectivity fails!
 pub async fn apply_network_isolation(client: &ApiClient, state_dir: &Path) -> (bool, String) {
-    let Some((host, port, is_https)) = parse_server_endpoint(&client.base) else {
+    let active_url = client.active_base();
+    let Some((host, port, is_https)) = parse_server_endpoint(active_url) else {
         return (
             false,
-            format!("cannot parse server URL '{}' for isolation allowlist", client.base),
+            format!("cannot parse server URL '{active_url}' for isolation allowlist"),
         );
     };
     let proto_label = if is_https { "HTTPS" } else { "HTTP" };
@@ -879,6 +881,215 @@ Remove-Item -Path {state} -Recurse -Force
         let _ = std::fs::remove_dir_all(state_dir);
         if let Some(p) = exe_path {
             let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Built-in, audited native OS quick-fix routines (zero arbitrary injection).
+async fn run_quick_fix(fix_key: &str) -> (bool, String) {
+    let key = fix_key.trim().to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        match key.as_str() {
+            "empty_recycle_bin" => {
+                let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$before = 0L
+foreach ($d in Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -ne $null }) {
+  $rb = Join-Path $d.Root '$Recycle.Bin'
+  if (Test-Path $rb) {
+    $s = (Get-ChildItem -LiteralPath $rb -Force -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+    if ($s) { $before += [int64]$s }
+  }
+}
+Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+foreach ($d in Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -ne $null }) {
+  $rb = Join-Path $d.Root '$Recycle.Bin'
+  if (Test-Path $rb) {
+    Get-ChildItem -LiteralPath $rb -Force -ErrorAction SilentlyContinue | ForEach-Object {
+      Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+$mb = [math]::Round($before / 1MB, 1)
+Write-Output "Recycle Bin emptied across local drives (freed ~${mb} MB)."
+"#;
+                run_admin_shell(script).await
+            }
+            "clean_temp" => {
+                let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$paths = @("$env:WINDIR\Temp", "$env:TEMP")
+Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+  $t = Join-Path $_.FullName "AppData\Local\Temp"
+  if (Test-Path $t) { $paths += $t }
+}
+$freed = 0L
+$removed = 0
+foreach ($p in ($paths | Select-Object -Unique)) {
+  if (-not (Test-Path $p)) { continue }
+  Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    $sz = if ($_.PSIsContainer) { 0L } else { $_.Length }
+    try {
+      Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
+      $freed += $sz
+      $removed++
+    } catch {}
+  }
+}
+$mb = [math]::Round($freed / 1MB, 1)
+Write-Output "Temp cleanup complete: removed $removed items (~${mb} MB freed; in-use files safely skipped)."
+"#;
+                run_admin_shell(script).await
+            }
+            "check_disk" => {
+                let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$vols = Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' }
+if (-not $vols) { Write-Output "No fixed NTFS volumes found."; exit 0 }
+foreach ($v in $vols) {
+  $dl = $v.DriveLetter
+  Write-Output "=== Scanning ${dl}: ($($v.FileSystemLabel)) ==="
+  try {
+    $res = Repair-Volume -DriveLetter $dl -Scan -ErrorAction Stop
+    Write-Output "Result: $res"
+  } catch {
+    & chkdsk.exe "${dl}:" /scan 2>&1 | Select-Object -Last 20 | ForEach-Object { Write-Output $_ }
+  }
+}
+"#;
+                run_admin_shell(script).await
+            }
+            "schedule_disk_repair" => {
+                let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$out = cmd.exe /c "echo Y | chkdsk.exe C: /f /r" 2>&1
+$out | ForEach-Object { Write-Output $_ }
+Write-Output "Disk bad-sector repair (/f /r) scheduled for next reboot on C:."
+"#;
+                run_admin_shell(script).await
+            }
+            "flush_dns" => run_admin_shell("ipconfig /flushdns").await,
+            "repair_os_files" => {
+                let script = r#"
+Write-Output "Running Windows System File Checker (sfc /scannow)..."
+& sfc.exe /scannow 2>&1 | ForEach-Object { Write-Output $_ }
+"#;
+                run_admin_shell(script).await
+            }
+            "trim_drives" => {
+                let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$vols = Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' }
+foreach ($v in $vols) {
+  Write-Output "Optimizing/TRIM volume $($v.DriveLetter):..."
+  Optimize-Volume -DriveLetter $v.DriveLetter -ReTrim -Verbose 4>&1 | ForEach-Object { Write-Output $_ }
+}
+Write-Output "Drive optimization complete."
+"#;
+                run_admin_shell(script).await
+            }
+            other => (false, format!("unknown Windows quick fix: {other}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match key.as_str() {
+            "empty_recycle_bin" => {
+                let script = r#"
+bytes=0
+for d in /root/.local/share/Trash /home/*/.local/share/Trash; do
+  [ -d "$d" ] || continue
+  sz=$(du -sb "$d" 2>/dev/null | awk '{print $1}')
+  bytes=$((bytes + ${sz:-0}))
+  rm -rf "$d/files/"* "$d/info/"* 2>/dev/null || true
+done
+mb=$(awk "BEGIN {printf \"%.1f\", $bytes/1048576}")
+echo "Trash emptied across local accounts (freed ~${mb} MB)."
+"#;
+                run_admin_shell(script).await
+            }
+            "clean_temp" => {
+                let script = r#"
+find /tmp -mindepth 1 -mtime +1 -delete 2>/dev/null || true
+if command -v journalctl >/dev/null 2>&1; then
+  journalctl --vacuum-time=7d 2>&1 | tail -n 5
+fi
+if command -v apt-get >/dev/null 2>&1; then
+  apt-get clean 2>&1 || true
+fi
+echo "System temp files, package cache, and old journals cleaned."
+"#;
+                run_admin_shell(script).await
+            }
+            "check_disk" => {
+                let script = r#"
+echo "=== Internal Block Devices & Filesystem Health ==="
+lsblk -d -o NAME,MODEL,SIZE,ROTA,TRAN 2>/dev/null || true
+echo ""
+if command -v smartctl >/dev/null 2>&1; then
+  for dev in /dev/sd? /dev/nvme?n?; do
+    [ -e "$dev" ] || continue
+    echo "--- SMART check: $dev ---"
+    smartctl -H "$dev" 2>/dev/null | grep -E "Model|result|overall-health" || true
+    smartctl -t short "$dev" 2>/dev/null | grep -E "Testing has begun|Please wait" || true
+  done
+else
+  echo "smartctl not installed; checking kernel disk I/O log:"
+fi
+dmesg -T 2>/dev/null | grep -iE "I/O error|bad sector|blk_update_request|nvme.*error|ata.*error" | tail -n 15 || echo "No recent kernel disk I/O errors."
+"#;
+                run_admin_shell(script).await
+            }
+            "schedule_disk_repair" => {
+                let script = r#"
+touch /forcefsck 2>/dev/null || true
+root_dev=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+if [ -n "$root_dev" ] && command -v tune2fs >/dev/null 2>&1; then
+  tune2fs -c 1 "$root_dev" 2>&1 || true
+fi
+echo "Scheduled filesystem integrity check on next reboot (root: ${root_dev:-unknown})."
+"#;
+                run_admin_shell(script).await
+            }
+            "flush_dns" => {
+                let script = r#"
+if command -v resolvectl >/dev/null 2>&1; then
+  resolvectl flush-caches && echo "systemd-resolved DNS cache flushed."
+elif command -v systemd-resolve >/dev/null 2>&1; then
+  systemd-resolve --flush-caches && echo "DNS cache flushed."
+elif command -v nscd >/dev/null 2>&1; then
+  nscd -i hosts && echo "nscd host cache flushed."
+else
+  echo "No local DNS cache daemon running (using direct /etc/resolv.conf)."
+fi
+"#;
+                run_admin_shell(script).await
+            }
+            "repair_os_files" => {
+                let script = r#"
+if command -v dpkg >/dev/null 2>&1; then
+  dpkg --configure -a 2>&1 || true
+  apt-get check 2>&1
+elif command -v rpm >/dev/null 2>&1; then
+  rpm --rebuilddb 2>&1 && echo "RPM database verified."
+else
+  echo "Package manager check not applicable on this distribution."
+fi
+"#;
+                run_admin_shell(script).await
+            }
+            "trim_drives" => {
+                let script = r#"
+if command -v fstrim >/dev/null 2>&1; then
+  fstrim -av 2>&1
+else
+  echo "fstrim utility not installed."
+fi
+"#;
+                run_admin_shell(script).await
+            }
+            other => (false, format!("unknown Linux quick fix: {other}")),
         }
     }
 }

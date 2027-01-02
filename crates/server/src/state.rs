@@ -135,6 +135,11 @@ pub async fn agent_config(state: &AppState) -> openendpoint_common::AgentConfig 
     if get_bool(state, "auto_migrate_agents", false).await {
         c.server_url = public_url(state).await;
     }
+    c.local_server_url = get_setting(state, "local_server_url")
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().trim_end_matches('/').to_string());
     state.cache.set_json("oe:agent_config", &c, SETTING_TTL_SECS).await;
     c
 }

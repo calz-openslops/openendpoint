@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import ToolTabs from '../components/ToolTabs.vue'
@@ -62,6 +62,59 @@ const QUICK_LINUX_COMMANDS = [
   'systemctl --failed',
 ]
 
+const QUICK_FIXES = [
+  {
+    key: 'empty_recycle_bin',
+    title: 'Empty Recycle Bin / Trash',
+    desc: 'Safely empties Recycle Bin (Windows) or Trash folders (Linux) across local accounts and reports freed space.',
+    badge: 'Cleanup',
+    confirm: false,
+  },
+  {
+    key: 'clean_temp',
+    title: 'Clean Temp & Cache Files',
+    desc: 'Clears temporary directories and stale caches while skipping active/in-use files.',
+    badge: 'Cleanup',
+    confirm: false,
+  },
+  {
+    key: 'check_disk',
+    title: 'Check Disk & Bad Sectors',
+    desc: 'Runs a non-destructive online NTFS scan (Windows) or SMART short self-test & kernel disk error check (Linux).',
+    badge: 'Disk Health',
+    confirm: false,
+  },
+  {
+    key: 'schedule_disk_repair',
+    title: 'Schedule Bad-Sector Repair',
+    desc: 'Schedules chkdsk /f /r (Windows) or boot-time fsck (Linux) on the next reboot to repair bad sectors.',
+    badge: 'Disk Repair',
+    confirm: true,
+  },
+  {
+    key: 'flush_dns',
+    title: 'Flush DNS Cache',
+    desc: 'Clears stale local DNS resolver entries to fix name resolution issues immediately.',
+    badge: 'Network',
+    confirm: false,
+  },
+  {
+    key: 'repair_os_files',
+    title: 'Repair System Files',
+    desc: 'Runs sfc /scannow (Windows) or dpkg --configure -a & apt-get check (Linux) to repair OS integrity.',
+    badge: 'OS Integrity',
+    confirm: false,
+  },
+  {
+    key: 'trim_drives',
+    title: 'Optimize / TRIM SSDs',
+    desc: 'Runs Optimize-Volume -ReTrim (Windows) or fstrim -av (Linux) to keep SSD performance fast.',
+    badge: 'Storage',
+    confirm: false,
+  },
+]
+
+const route = useRoute()
 const router = useRouter()
 const toolTabs = findToolById('tool4')?.tabs || []
 const operator = computed(() => canOperate())
@@ -92,9 +145,10 @@ const statusFilter = ref('all')
 
 // Active Remote Portal session state
 const activeComputer = ref<Agent | null>(null)
-const portalMode = ref<'powershell' | 'display'>('powershell')
+const portalMode = ref<'powershell' | 'display' | 'quick_fix'>('powershell')
 const psInput = ref('')
 const sendingCmd = ref(false)
+const runningFixKey = ref('')
 const displayControl = ref<'view' | 'control'>('control')
 const displayQuality = ref<'auto' | 'balanced' | 'high'>('auto')
 const displayMonitor = ref('all')
@@ -138,6 +192,25 @@ const activeShellHistory = computed(() => {
     .reverse()
 })
 
+const activeQuickFixHistory = computed(() => {
+  if (!activeComputer.value) return []
+  return actions.value
+    .filter((a) => a.agent_id === activeComputer.value?.id && a.kind === 'quick_fix')
+    .slice(0, 12)
+})
+
+function isWindows(a: Agent | null | undefined) {
+  return (a?.os || '').toLowerCase() === 'windows'
+}
+
+function shellLabel(a: Agent | null | undefined) {
+  return isWindows(a) ? 'Remote PowerShell' : 'Remote SSH'
+}
+
+function shellShortLabel(a: Agent | null | undefined) {
+  return isWindows(a) ? 'PowerShell' : 'Remote SSH'
+}
+
 const quickCommands = computed(() => {
   if (!activeComputer.value) return QUICK_PS_COMMANDS
   return activeComputer.value.os.toLowerCase() === 'windows' ? QUICK_PS_COMMANDS : QUICK_LINUX_COMMANDS
@@ -176,12 +249,35 @@ async function load(quiet = false) {
   }
 }
 
-function openPortal(c: Agent, mode: 'powershell' | 'display') {
+function openPortal(c: Agent, mode: 'powershell' | 'display' | 'quick_fix') {
   activeComputer.value = c
   portalMode.value = mode
   displaySessionActive.value = false
   displayMonitor.value = 'all'
   window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+async function runQuickFix(fix: (typeof QUICK_FIXES)[number]) {
+  if (!activeComputer.value || !operator.value) return
+  if (fix.confirm && !confirm(`Run "${fix.title}" on ${activeComputer.value.name}?`)) return
+  runningFixKey.value = fix.key
+  try {
+    await api('/remote/actions', {
+      method: 'POST',
+      body: {
+        agent_id: activeComputer.value.id,
+        kind: 'quick_fix',
+        command: fix.key,
+        detail: `Quick Fix: ${fix.title}`,
+      },
+    })
+    toast(`Queued "${fix.title}" for ${activeComputer.value.name}`)
+    await load(true)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to queue quick fix', 'error')
+  } finally {
+    runningFixKey.value = ''
+  }
 }
 
 function closePortal() {
@@ -390,8 +486,18 @@ async function submitQuickDeploy() {
   }
 }
 
-onMounted(() => {
-  load(false)
+onMounted(async () => {
+  await load(false)
+  const qAgent = String(route.query.agent_id || '')
+  const qMode = String(route.query.mode || '')
+  if (qAgent) {
+    const found = computers.value.find((c) => c.id === qAgent)
+    if (found) {
+      const mode: 'powershell' | 'display' | 'quick_fix' =
+        qMode === 'quick_fix' ? 'quick_fix' : qMode === 'display' ? 'display' : 'powershell'
+      openPortal(found, mode)
+    }
+  }
   offLive = onLive((event) => {
     // Patch heartbeat timestamps in-place without flickering the table
     if (event.type === 'agent_seen' && event.agent_id) {
@@ -420,7 +526,7 @@ onBeforeUnmount(() => {
     <div class="page-head">
       <div>
         <h1 class="page-title">Remote Portal</h1>
-        <p class="page-sub">PowerShell remote console, Display Portal screen access, and instant endpoint control.</p>
+        <p class="page-sub">Remote PowerShell (Windows), Remote SSH (Linux), Quick Fixes, Display Portal, and instant endpoint control.</p>
       </div>
       <div class="page-actions">
         <button class="btn" @click="load(true)"><Icon name="refresh" :size="15" /> Refresh</button>
@@ -480,7 +586,10 @@ onBeforeUnmount(() => {
         <div class="card-actions">
           <div class="range-pills">
             <button class="range-pill" :class="{ active: portalMode === 'powershell' }" @click="portalMode = 'powershell'">
-              PowerShell / Shell
+              {{ shellLabel(activeComputer) }}
+            </button>
+            <button class="range-pill" :class="{ active: portalMode === 'quick_fix' }" @click="portalMode = 'quick_fix'">
+              Quick Fixes
             </button>
             <button class="range-pill" :class="{ active: portalMode === 'display' }" @click="portalMode = 'display'">
               Display Portal
@@ -530,12 +639,12 @@ onBeforeUnmount(() => {
 
           <div class="ps-console">
             <div class="ps-bar">
-              <span>{{ activeComputer.os.toLowerCase() === 'windows' ? 'Windows PowerShell Remote Portal' : 'Linux Remote Shell Portal' }} · {{ activeComputer.hostname }}</span>
+              <span>{{ isWindows(activeComputer) ? 'Windows Remote PowerShell Portal' : 'Linux Remote SSH / Shell Portal' }} · {{ activeComputer.hostname }}</span>
               <span>Agent relay · audited</span>
             </div>
             <div class="ps-output">
               <div v-if="!activeShellHistory.length" style="color: #7d8ea3">
-                Ready to execute commands on {{ activeComputer.hostname }}. Type a command below or click a quick command chip above.
+                Ready to execute {{ isWindows(activeComputer) ? 'PowerShell' : 'SSH / shell' }} commands on {{ activeComputer.hostname }}. Type a command below or click a quick command chip above.
               </div>
               <div v-for="entry in activeShellHistory" :key="entry.id" class="ps-entry">
                 <div class="ps-prompt-line">{{ promptLabel }} {{ entry.command || entry.detail }}</div>
@@ -550,12 +659,61 @@ onBeforeUnmount(() => {
               <input
                 v-model="psInput"
                 :disabled="!operator || sendingCmd"
-                :placeholder="operator ? 'Enter PowerShell / shell command and press Enter…' : 'Operator permissions required'"
+                :placeholder="operator ? (isWindows(activeComputer) ? 'Enter PowerShell command and press Enter…' : 'Enter Linux SSH / shell command and press Enter…') : 'Operator permissions required'"
               />
               <button type="submit" class="btn btn-sm btn-primary" :disabled="!operator || sendingCmd || !psInput.trim()">
                 {{ sendingCmd ? 'Sending…' : 'Run' }}
               </button>
             </form>
+          </div>
+        </div>
+
+        <!-- Native System Quick Fixes -->
+        <div v-else-if="portalMode === 'quick_fix'">
+          <div class="grid cols-3 mb" style="gap: 12px">
+            <div
+              v-for="fix in QUICK_FIXES"
+              :key="fix.key"
+              class="card"
+              style="padding: 14px; display: flex; flex-direction: column; justify-content: space-between; gap: 10px"
+            >
+              <div>
+                <div class="between" style="gap: 8px; margin-bottom: 6px">
+                  <strong style="font-size: 13.5px">{{ fix.title }}</strong>
+                  <span class="badge badge-neutral" style="font-size: 10px">{{ fix.badge }}</span>
+                </div>
+                <p class="faint" style="font-size: 12px; margin: 0; line-height: 1.45">{{ fix.desc }}</p>
+              </div>
+              <div>
+                <button
+                  class="btn btn-sm btn-primary"
+                  style="width: 100%"
+                  :disabled="!operator || runningFixKey === fix.key"
+                  @click="runQuickFix(fix)"
+                >
+                  <span v-if="runningFixKey === fix.key" class="spinner"></span>
+                  <Icon v-else name="play" :size="12" />
+                  Run on {{ activeComputer.name }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="activeQuickFixHistory.length" class="ps-console">
+            <div class="ps-bar">
+              <span>Quick Fix Results · {{ activeComputer.hostname }}</span>
+              <span>Audited native actions</span>
+            </div>
+            <div class="ps-output" style="max-height: 220px">
+              <div v-for="entry in activeQuickFixHistory" :key="entry.id" class="ps-entry">
+                <div class="ps-prompt-line">
+                  [{{ entry.status.toUpperCase() }}] {{ entry.detail || entry.command }} · {{ fmtDateTime(entry.created_at) }}
+                </div>
+                <div class="ps-resp-line">
+                  {{ entry.output || 'Queued — waiting for agent to report results…' }}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -695,7 +853,10 @@ onBeforeUnmount(() => {
               <td>
                 <div class="cell-actions">
                   <button class="btn btn-sm btn-primary" @click="openPortal(c, 'powershell')">
-                    <Icon name="terminal" :size="13" /> PowerShell
+                    <Icon name="terminal" :size="13" /> {{ shellShortLabel(c) }}
+                  </button>
+                  <button class="btn btn-sm" @click="openPortal(c, 'quick_fix')">
+                    <Icon name="wrench" :size="13" /> Quick Fix
                   </button>
                   <button class="btn btn-sm" @click="openPortal(c, 'display')">
                     <Icon name="monitor" :size="13" /> Display Portal

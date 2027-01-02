@@ -42,6 +42,9 @@ enum Command {
     Enroll {
         #[arg(long)]
         server: String,
+        /// Optional local LAN server URL for automatic LAN-first routing with HTTPS failover.
+        #[arg(long)]
+        local_server: Option<String>,
         #[arg(long)]
         key: String,
         #[arg(long)]
@@ -58,6 +61,9 @@ enum Command {
     SetServer {
         /// New OpenEndpoint server URL (e.g. https://endpoint.yourdomain.com)
         server: String,
+        /// Optional local LAN server URL (e.g. http://192.168.1.50:10084) for LAN-first failover.
+        #[arg(long)]
+        local_server: Option<String>,
         /// Skip TLS certificate verification (lab/self-signed only).
         #[arg(long)]
         insecure: bool,
@@ -112,6 +118,7 @@ async fn main() -> Result<()> {
     match cmd {
         Command::Enroll {
             server,
+            local_server,
             key,
             name,
             tags,
@@ -123,6 +130,14 @@ async fn main() -> Result<()> {
             if server.is_empty() {
                 anyhow::bail!("server URL must start with https:// or http://");
             }
+            let local_server_url = match local_server {
+                Some(ref raw) => {
+                    let norm = openendpoint_common::normalize_server_url(raw)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    if norm.is_empty() { None } else { Some(norm) }
+                }
+                None => None,
+            };
             info!(%server, "enrolling agent");
             let hw = collector::collect_hardware_identity();
             let response = client::enroll(
@@ -138,8 +153,10 @@ async fn main() -> Result<()> {
             )
             .await?;
             let host = config::hostname();
+            let effective_local = local_server_url.or(response.config.local_server_url);
             let settings = AgentSettings {
                 server_url: server,
+                local_server_url: effective_local,
                 agent_key: response.agent_key,
                 agent_id: response.agent_id.clone(),
                 name: name.unwrap_or_else(|| host.clone()),
@@ -169,6 +186,7 @@ async fn main() -> Result<()> {
         }
         Command::SetServer {
             server,
+            local_server,
             insecure,
             ca_cert,
             skip_test,
@@ -194,12 +212,20 @@ async fn main() -> Result<()> {
             }
             let old = settings.server_url.clone();
             settings.server_url = normalized.clone();
+            if let Some(raw_local) = local_server {
+                let norm_local = openendpoint_common::normalize_server_url(&raw_local)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                settings.local_server_url = if norm_local.is_empty() { None } else { Some(norm_local) };
+            }
             settings.insecure_tls = insecure;
             settings.ca_cert_path = next_ca;
             settings.save(&config_path)?;
             println!("✅ Updated server endpoint:");
             println!("   from:   {old}");
             println!("   to:     {normalized}");
+            if let Some(ref l) = settings.local_server_url {
+                println!("   local:  {l} (LAN-first with HTTPS failover)");
+            }
             println!("   config: {}", config_path.display());
             println!("Restart the OpenEndpoint service to apply immediately.");
         }
@@ -325,6 +351,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         cfg.insecure_tls,
         cfg.ca_cert_path.as_deref(),
     )?;
+    client.set_local_server(cfg.local_server_url.as_deref());
 
     // Keep Windows Control Panel -> Programs & Features DisplayVersion in sync after silent updates
     sync_windows_uninstall_version();
@@ -471,6 +498,8 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
             || pending_status.is_some()
             || now >= next_heartbeat;
         if due {
+            // Re-probe local LAN at most once every 5 min when currently on remote HTTPS (skipped while gaming)
+            client.maybe_recheck_local(collector.is_gaming_active()).await;
             let backlog_send: Vec<MetricsSample> = backlog.iter().take(120).cloned().collect();
             let logs_send: Vec<LogItem> = log_backlog.iter().take(250).cloned().collect();
             let payload = IngestRequest {
@@ -508,7 +537,16 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                         pending_status = None;
                     }
                     if let Some(server_cfg) = response.config {
+                        let prev_local = cfg.local_server_url.clone();
                         cfg.apply_server_config(&server_cfg);
+                        if cfg.local_server_url != prev_local {
+                            client.set_local_server(cfg.local_server_url.as_deref());
+                            let _ = cfg.save(&config_path);
+                            info!(
+                                local_server = cfg.local_server_url.as_deref().unwrap_or("disabled"),
+                                "updated local LAN failover route from server config"
+                            );
+                        }
 
                         // Safe zero-downtime migration to a server-configured public HTTPS endpoint URL
                         if let Some(target_url) = server_cfg
@@ -528,10 +566,11 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                                     cfg.insecure_tls,
                                     cfg.ca_cert_path.as_deref(),
                                 ) {
-                                    Ok(next_client) => match next_client.check_health().await {
+                                    Ok(mut next_client) => match next_client.check_health().await {
                                         Ok(()) => {
                                             let prev = cfg.server_url.clone();
                                             cfg.server_url = target_url.clone();
+                                            next_client.set_local_server(cfg.local_server_url.as_deref());
                                             if let Err(e) = cfg.save(&config_path) {
                                                 warn!(error = %e, "failed to save migrated server_url");
                                                 cfg.server_url = prev;

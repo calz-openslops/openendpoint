@@ -5,6 +5,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSettings {
     pub server_url: String,
+    /// Optional local LAN URL (e.g. `http://192.168.1.50:10084`). When reachable, the agent
+    /// uses LAN directly; if offline/away from LAN, it fails over seamlessly to `server_url`.
+    #[serde(default)]
+    pub local_server_url: Option<String>,
     pub agent_key: String,
     pub agent_id: String,
     pub name: String,
@@ -154,6 +158,14 @@ impl AgentSettings {
         self.system_base_w = cfg.system_base_w;
         if cfg.fps_file.is_some() {
             self.fps_file = cfg.fps_file.clone();
+        }
+        if let Some(ref local) = cfg.local_server_url {
+            let trimmed = local.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                self.local_server_url = None;
+            } else {
+                self.local_server_url = Some(trimmed.to_string());
+            }
         }
     }
 }

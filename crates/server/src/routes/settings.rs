@@ -10,6 +10,7 @@ use serde_json::{json, Map, Value};
 const EDITABLE: &[&str] = &[
     "site_name",
     "public_url",
+    "local_server_url",
     "auto_migrate_agents",
     "agent_auto_update",
     "electricity_rate",
@@ -90,7 +91,7 @@ pub async fn patch_settings(
             continue;
         }
         match key.as_str() {
-            "public_url" => {
+            "public_url" | "local_server_url" => {
                 val = openendpoint_common::normalize_server_url(&val)
                     .map_err(AppError::bad)?;
             }

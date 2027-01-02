@@ -34,6 +34,8 @@ pub struct Collector {
     last_gpu: Option<GpuSample>,
     /// Cached computer / motherboard model (static hardware, probed once).
     cached_computer_model: Option<Option<String>>,
+    /// Cached RAM details with manufacturer, DDR type & speed (static hardware, probed once).
+    cached_ram_detail: Option<Option<String>>,
     /// Cached battery reading (sampled once a minute to keep CPU near zero).
     battery_cache: Option<(Instant, BatterySample)>,
     /// Cached static laptop battery health & cycle count (refreshed every 6h; never runs on desktops).
@@ -118,6 +120,7 @@ impl Collector {
             fps: FpsMonitor::new(),
             last_gpu: None,
             cached_computer_model: None,
+            cached_ram_detail: None,
             battery_cache: None,
             #[cfg(windows)]
             win_battery_static: None,
@@ -385,11 +388,12 @@ impl Collector {
         });
 
         let mem_total = self.sys.total_memory();
-        let ram_detail = if mem_total > 0 {
-            let gb = mem_total as f64 / (1024.0 * 1024.0 * 1024.0);
-            Some(format!("{:.0} GB", gb.round()))
+        let ram_detail = if let Some(ref cached) = self.cached_ram_detail {
+            cached.clone()
         } else {
-            None
+            let detail = collect_ram_detail(mem_total);
+            self.cached_ram_detail = Some(detail.clone());
+            detail
         };
 
         let mut mac_addresses: Vec<Value> = Vec::new();
@@ -2709,4 +2713,470 @@ mod model_tests {
             Some("MSI MAG B650 TOMAHAWK WIFI (MS-7D75)")
         );
     }
+
+    #[test]
+    fn formats_ram_manufacturer_type_and_speed() {
+        let dimms = vec![
+            RamModuleInfo {
+                size_bytes: 16 * 1024 * 1024 * 1024,
+                manufacturer: Some("029E".into()),
+                part_number: Some("CMK32GX5M2B6000C36".into()),
+                ddr_type: Some("DDR5".into()),
+                speed_mts: Some(6000),
+            },
+            RamModuleInfo {
+                size_bytes: 16 * 1024 * 1024 * 1024,
+                manufacturer: Some("029E".into()),
+                part_number: Some("CMK32GX5M2B6000C36".into()),
+                ddr_type: Some("DDR5".into()),
+                speed_mts: Some(6000),
+            },
+        ];
+        assert_eq!(
+            format_ram_detail(32 * 1024 * 1024 * 1024, &dimms).as_deref(),
+            Some("32 GB DDR5-6000 · Corsair (2×16GB)")
+        );
+        assert_eq!(
+            normalize_ram_manufacturer("80AD000080AD").as_deref(),
+            Some("SK Hynix")
+        );
+        assert_eq!(
+            normalize_ram_manufacturer("019800000000").as_deref(),
+            Some("Kingston")
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RAM Manufacturer, DDR Type & Speed Detection (SMBIOS Type 17 / Win32_PhysicalMemory)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RamModuleInfo {
+    size_bytes: u64,
+    manufacturer: Option<String>,
+    part_number: Option<String>,
+    ddr_type: Option<String>,
+    speed_mts: Option<u32>,
+}
+
+fn normalize_ram_manufacturer(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    const IGNORE: &[&str] = &[
+        "unknown",
+        "undefined",
+        "none",
+        "n/a",
+        "not specified",
+        "no dimm",
+        "empty",
+        "manufacturer",
+        "to be filled by o.e.m.",
+        "default string",
+        "0000",
+        "ffff",
+        "00000000",
+    ];
+    if IGNORE.iter().any(|bad| low == *bad) || low.chars().all(|c| c == '0' || c == 'f' || c == 'x') {
+        return None;
+    }
+    // Common JEDEC 2-byte/4-byte hex manufacturer codes seen in SMBIOS Type 17 & WMI
+    let hex_clean = low.trim_start_matches("0x");
+    let jedec = if hex_clean.starts_with("029e") || hex_clean == "29e" || low.contains("corsair") {
+        Some("Corsair")
+    } else if hex_clean.starts_with("0198") || hex_clean.starts_with("8098") || low.contains("kingston") {
+        Some("Kingston")
+    } else if hex_clean.starts_with("80ad") || hex_clean.starts_with("00ad") || low.contains("hynix") {
+        Some("SK Hynix")
+    } else if hex_clean.starts_with("80ce") || hex_clean.starts_with("00ce") || low.contains("samsung") {
+        Some("Samsung")
+    } else if hex_clean.starts_with("859b") || hex_clean.starts_with("059b") || low.contains("crucial") {
+        Some("Crucial")
+    } else if hex_clean.starts_with("802c") || hex_clean.starts_with("002c") || low.contains("micron") {
+        Some("Micron")
+    } else if hex_clean.starts_with("04cd") || hex_clean.starts_with("84cd") || low.contains("g.skill") || low.contains("gskill") {
+        Some("G.Skill")
+    } else if hex_clean.starts_with("04cb") || low.contains("adata") {
+        Some("ADATA")
+    } else if hex_clean.starts_with("04ef") || low.contains("team") {
+        Some("TeamGroup")
+    } else if hex_clean.starts_with("8502") || low.contains("patriot") {
+        Some("Patriot")
+    } else if hex_clean.starts_with("014f") || low.contains("transcend") {
+        Some("Transcend")
+    } else if hex_clean.starts_with("017a") || low.contains("apacer") {
+        Some("Apacer")
+    } else if hex_clean.starts_with("02fe") || low.contains("elpida") {
+        Some("Elpida")
+    } else if hex_clean.starts_with("01ba") || low.contains("pny") {
+        Some("PNY")
+    } else if hex_clean.starts_with("830b") || low.contains("nanya") {
+        Some("Nanya")
+    } else if hex_clean.starts_with("06c1") || low.contains("lexar") {
+        Some("Lexar")
+    } else if hex_clean.starts_with("09fe") || low.contains("klevv") {
+        Some("KLEVV")
+    } else if low.contains("dell") {
+        Some("Dell")
+    } else if low.contains("hp") || low.contains("hewlett") {
+        Some("HP")
+    } else if low.contains("lenovo") {
+        Some("Lenovo")
+    } else if low.contains("apple") {
+        Some("Apple")
+    } else {
+        None
+    };
+    if let Some(brand) = jedec {
+        return Some(brand.to_string());
+    }
+    // Skip opaque hex-only strings that weren't in our JEDEC table
+    if trimmed.len() >= 4 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn smbios_ddr_type(code: u16) -> Option<&'static str> {
+    match code {
+        20 => Some("DDR"),
+        21 => Some("DDR2"),
+        24 => Some("DDR3"),
+        26 => Some("DDR4"),
+        27 => Some("LPDDR"),
+        28 => Some("LPDDR2"),
+        29 => Some("LPDDR3"),
+        30 => Some("LPDDR4"),
+        34 => Some("DDR5"),
+        35 => Some("LPDDR5"),
+        _ => None,
+    }
+}
+
+fn format_ram_detail(mem_total: u64, modules: &[RamModuleInfo]) -> Option<String> {
+    let dimm_total: u64 = modules.iter().map(|m| m.size_bytes).sum();
+    let total = if dimm_total > 0 { dimm_total } else { mem_total };
+    if total == 0 {
+        return None;
+    }
+    let total_gb = (total as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
+    let mut headline = format!("{total_gb} GB");
+
+    if modules.is_empty() {
+        return Some(headline);
+    }
+
+    let ddr = modules.iter().find_map(|m| m.ddr_type.as_deref());
+    let speed = modules.iter().filter_map(|m| m.speed_mts).filter(|&s| s >= 400 && s <= 20000).max();
+    match (ddr, speed) {
+        (Some(t), Some(s)) => headline.push_str(&format!(" {t}-{s}")),
+        (Some(t), None) => headline.push_str(&format!(" {t}")),
+        (None, Some(s)) => headline.push_str(&format!(" {s} MT/s")),
+        (None, None) => {}
+    }
+
+    let mut brands: Vec<String> = Vec::new();
+    for m in modules {
+        let vendor = m
+            .manufacturer
+            .as_deref()
+            .and_then(normalize_ram_manufacturer)
+            .or_else(|| {
+                m.part_number
+                    .as_deref()
+                    .and_then(|p| {
+                        let p = p.trim();
+                        if p.len() >= 4 && !p.eq_ignore_ascii_case("unknown") && !p.eq_ignore_ascii_case("not specified") {
+                            Some(p.to_string())
+                        } else {
+                            None
+                        }
+                    })
+            });
+        if let Some(v) = vendor {
+            if !brands.iter().any(|b| b.eq_ignore_ascii_case(&v)) {
+                brands.push(v);
+            }
+        }
+    }
+
+    let mut suffix_parts = Vec::new();
+    if !brands.is_empty() {
+        suffix_parts.push(brands.join(" / "));
+    }
+    if modules.len() >= 2 {
+        let first_sz = modules[0].size_bytes;
+        if first_sz > 0 && modules.iter().all(|m| m.size_bytes == first_sz) {
+            let stick_gb = (first_sz as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
+            if stick_gb > 0 {
+                suffix_parts.push(format!("({}×{}GB)", modules.len(), stick_gb));
+            }
+        }
+    }
+
+    if !suffix_parts.is_empty() {
+        headline.push_str(" · ");
+        headline.push_str(&suffix_parts.join(" "));
+    }
+    Some(headline)
+}
+
+fn collect_ram_detail(mem_total: u64) -> Option<String> {
+    let modules = probe_ram_modules();
+    format_ram_detail(mem_total, &modules)
+}
+
+#[cfg(windows)]
+fn probe_ram_modules() -> Vec<RamModuleInfo> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$mems = @(Get-CimInstance Win32_PhysicalMemory | Where-Object { $_.Capacity -gt 0 })
+$out = @()
+foreach ($m in $mems) {
+  $spd = if ($m.ConfiguredClockSpeed -and $m.ConfiguredClockSpeed -gt 0) { [int]$m.ConfiguredClockSpeed } elseif ($m.Speed) { [int]$m.Speed } else { $null }
+  $out += @{
+    size = [int64]$m.Capacity
+    mfr = "$($m.Manufacturer)".Trim()
+    part = "$($m.PartNumber)".Trim()
+    stype = [int]$m.SMBIOSMemoryType
+    speed = $spd
+  }
+}
+$out | ConvertTo-Json -Compress
+"#;
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let parsed: Vec<Value> = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Array(a)) => a,
+        Ok(obj @ Value::Object(_)) => vec![obj],
+        _ => Vec::new(),
+    };
+    parsed
+        .into_iter()
+        .filter_map(|v| {
+            let size = v.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+            if size == 0 {
+                return None;
+            }
+            let mfr = v.get("mfr").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let part = v.get("part").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let stype = v.get("stype").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+            let speed = v.get("speed").and_then(|x| x.as_u64()).map(|s| s as u32);
+            Some(RamModuleInfo {
+                size_bytes: size,
+                manufacturer: mfr,
+                part_number: part,
+                ddr_type: smbios_ddr_type(stype).map(str::to_string),
+                speed_mts: speed,
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_ram_modules() -> Vec<RamModuleInfo> {
+    // 1) Pure-Rust native SMBIOS Type 17 parser from /sys/firmware/dmi/tables/DMI (zero external tools!)
+    if let Ok(bytes) = std::fs::read("/sys/firmware/dmi/tables/DMI") {
+        let mods = parse_smbios_type17(&bytes);
+        if !mods.is_empty() {
+            return mods;
+        }
+    }
+    // 2) Fallback: dmidecode -t memory if installed
+    if let Ok(out) = std::process::Command::new("dmidecode")
+        .args(["-t", "memory"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut mods = Vec::new();
+            let mut cur_size: u64 = 0;
+            let mut cur_mfr: Option<String> = None;
+            let mut cur_part: Option<String> = None;
+            let mut cur_type: Option<String> = None;
+            let mut cur_speed: Option<u32> = None;
+            let mut in_dev = false;
+
+            let flush = |mods: &mut Vec<RamModuleInfo>,
+                         sz: &mut u64,
+                         mfr: &mut Option<String>,
+                         part: &mut Option<String>,
+                         ty: &mut Option<String>,
+                         spd: &mut Option<u32>| {
+                if *sz > 0 {
+                    mods.push(RamModuleInfo {
+                        size_bytes: *sz,
+                        manufacturer: mfr.take(),
+                        part_number: part.take(),
+                        ddr_type: ty.take(),
+                        speed_mts: spd.take(),
+                    });
+                }
+                *sz = 0;
+                *mfr = None;
+                *part = None;
+                *ty = None;
+                *spd = None;
+            };
+
+            for line in text.lines() {
+                let l = line.trim();
+                if l.starts_with("Memory Device") {
+                    flush(&mut mods, &mut cur_size, &mut cur_mfr, &mut cur_part, &mut cur_type, &mut cur_speed);
+                    in_dev = true;
+                    continue;
+                }
+                if !in_dev {
+                    continue;
+                }
+                if let Some(rest) = l.strip_prefix("Size:") {
+                    let parts: Vec<&str> = rest.trim().split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        if let Ok(n) = parts[0].parse::<u64>() {
+                            cur_size = match parts[1].to_ascii_uppercase().as_str() {
+                                "GB" => n * 1024 * 1024 * 1024,
+                                "MB" => n * 1024 * 1024,
+                                _ => 0,
+                            };
+                        }
+                    }
+                } else if let Some(rest) = l.strip_prefix("Manufacturer:") {
+                    cur_mfr = Some(rest.trim().to_string());
+                } else if let Some(rest) = l.strip_prefix("Part Number:") {
+                    cur_part = Some(rest.trim().to_string());
+                } else if let Some(rest) = l.strip_prefix("Type:") {
+                    let t = rest.trim();
+                    if t.starts_with("DDR") || t.starts_with("LPDDR") {
+                        cur_type = Some(t.to_string());
+                    }
+                } else if let Some(rest) = l.strip_prefix("Configured Memory Speed:")
+                    .or_else(|| l.strip_prefix("Speed:"))
+                {
+                    if cur_speed.is_none() {
+                        if let Some(num) = rest.trim().split_whitespace().next() {
+                            if let Ok(v) = num.parse::<u32>() {
+                                cur_speed = Some(v);
+                            }
+                        }
+                    }
+                }
+            }
+            flush(&mut mods, &mut cur_size, &mut cur_mfr, &mut cur_part, &mut cur_type, &mut cur_speed);
+            if !mods.is_empty() {
+                return mods;
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_smbios_type17(buf: &[u8]) -> Vec<RamModuleInfo> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= buf.len() {
+        let rec_type = buf[pos];
+        let rec_len = buf[pos + 1] as usize;
+        if rec_len < 4 || pos + rec_len > buf.len() {
+            break;
+        }
+        // Locate end of double-NUL string table following the formatted section
+        let mut s_pos = pos + rec_len;
+        let mut strings: Vec<String> = Vec::new();
+        while s_pos < buf.len() {
+            if buf[s_pos] == 0 {
+                s_pos += 1;
+                if strings.is_empty() && s_pos < buf.len() && buf[s_pos] == 0 {
+                    s_pos += 1;
+                }
+                break;
+            }
+            let start = s_pos;
+            while s_pos < buf.len() && buf[s_pos] != 0 {
+                s_pos += 1;
+            }
+            strings.push(String::from_utf8_lossy(&buf[start..s_pos]).trim().to_string());
+            if s_pos < buf.len() {
+                s_pos += 1; // skip single NUL
+            }
+            if s_pos < buf.len() && buf[s_pos] == 0 {
+                s_pos += 1; // terminating NUL
+                break;
+            }
+        }
+
+        if rec_type == 17 && rec_len >= 27 {
+            let size_raw = u16::from_le_bytes([buf[pos + 0x0C], buf[pos + 0x0D]]);
+            let size_bytes: u64 = if size_raw == 0 || size_raw == 0xFFFF {
+                0
+            } else if size_raw == 0x7FFF && rec_len >= 0x20 {
+                let ext_mb = u32::from_le_bytes([
+                    buf[pos + 0x1C],
+                    buf[pos + 0x1D],
+                    buf[pos + 0x1E],
+                    buf[pos + 0x1F],
+                ]) & 0x7FFF_FFFF;
+                (ext_mb as u64) * 1024 * 1024
+            } else if (size_raw & 0x8000) != 0 {
+                ((size_raw & 0x7FFF) as u64) * 1024
+            } else {
+                (size_raw as u64) * 1024 * 1024
+            };
+
+            if size_bytes > 0 {
+                let mem_type = buf[pos + 0x12] as u16;
+                let speed = u16::from_le_bytes([buf[pos + 0x15], buf[pos + 0x16]]) as u32;
+                let cfg_speed = if rec_len >= 0x22 {
+                    u16::from_le_bytes([buf[pos + 0x20], buf[pos + 0x21]]) as u32
+                } else {
+                    0
+                };
+                let get_str = |idx: u8| -> Option<String> {
+                    if idx == 0 {
+                        None
+                    } else {
+                        strings.get((idx - 1) as usize).cloned().filter(|s| !s.is_empty())
+                    }
+                };
+                let mfr = get_str(buf[pos + 0x17]);
+                let part = if rec_len >= 0x1B { get_str(buf[pos + 0x1A]) } else { None };
+                let eff_speed = if cfg_speed > 0 && cfg_speed != 0xFFFF {
+                    Some(cfg_speed)
+                } else if speed > 0 && speed != 0xFFFF {
+                    Some(speed)
+                } else {
+                    None
+                };
+                out.push(RamModuleInfo {
+                    size_bytes,
+                    manufacturer: mfr,
+                    part_number: part,
+                    ddr_type: smbios_ddr_type(mem_type).map(str::to_string),
+                    speed_mts: eff_speed,
+                });
+            }
+        }
+        if rec_type == 127 {
+            break;
+        }
+        pos = s_pos;
+    }
+    out
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn probe_ram_modules() -> Vec<RamModuleInfo> {
+    Vec::new()
 }

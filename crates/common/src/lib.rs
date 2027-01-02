@@ -411,6 +411,10 @@ pub struct AgentConfig {
     /// Optional public HTTPS endpoint URL pushed by the server when auto-migration is enabled.
     #[serde(default)]
     pub server_url: Option<String>,
+    /// Optional local LAN server URL (e.g. `http://192.168.1.50:10084`) for automatic
+    /// zero-overhead LAN-first routing with instant HTTPS failover when away from LAN.
+    #[serde(default)]
+    pub local_server_url: Option<String>,
 }
 
 fn default_interval() -> u64 {
@@ -449,6 +453,7 @@ impl Default for AgentConfig {
             collect_error_logs: true,
             log_tail_lines: 400,
             server_url: None,
+            local_server_url: None,
         }
     }
 }

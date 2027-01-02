@@ -777,3 +777,428 @@ pub async fn update_cell(
     }));
     Ok(Json(json!({ "ok": true })))
 }
+
+// ---------------------------------------------------------------------------
+// Tool 3 · IT Asset Disposal Register (Donate / Sell to Junk Collector / Throw Away)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct DisposalRow {
+    pub id: String,
+    pub source_agent_id: Option<String>,
+    pub hostname: String,
+    pub computer_model: String,
+    pub serial_number: String,
+    pub mac_address: String,
+    pub cpu_model: String,
+    pub gpu_model: String,
+    pub ram_detail: String,
+    pub storage_summary: String,
+    pub monitor_summary: String,
+    pub category: String,
+    pub campus: String,
+    pub floor: String,
+    pub location: String,
+    pub purchase_date: String,
+    pub purchase_price_usd: Option<f64>,
+    pub disposal_method: String,
+    pub disposal_value_usd: Option<f64>,
+    pub recipient: String,
+    pub reason: String,
+    pub notes: String,
+    pub disposed_by: String,
+    pub disposed_at: i64,
+}
+
+fn normalize_disposal_method(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "donate" | "donated" | "donation" => "donate",
+        "junk_sale" | "junk" | "sell" | "sold" | "scrap" | "junk_collector" => "junk_sale",
+        _ => "trash",
+    }
+}
+
+pub async fn list_disposals(State(state): State<SharedState>) -> ApiResult<Value> {
+    let rows = sqlx::query_as::<_, DisposalRow>(
+        "SELECT * FROM inventory_disposals ORDER BY disposed_at DESC",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut donate = 0usize;
+    let mut junk_sale = 0usize;
+    let mut trash = 0usize;
+    let mut purchase_total_usd = 0.0_f64;
+    let mut recovered_total_usd = 0.0_f64;
+    for r in &rows {
+        match r.disposal_method.as_str() {
+            "donate" => donate += 1,
+            "junk_sale" => junk_sale += 1,
+            _ => trash += 1,
+        }
+        if let Some(p) = r.purchase_price_usd {
+            if p.is_finite() && p > 0.0 {
+                purchase_total_usd += p;
+            }
+        }
+        if let Some(v) = r.disposal_value_usd {
+            if v.is_finite() && v > 0.0 {
+                recovered_total_usd += v;
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "disposals": rows,
+        "summary": {
+            "total": rows.len(),
+            "donate": donate,
+            "junk_sale": junk_sale,
+            "trash": trash,
+            "purchase_total_usd": (purchase_total_usd * 100.0).round() / 100.0,
+            "recovered_total_usd": (recovered_total_usd * 100.0).round() / 100.0,
+        }
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct DisposeAgentInput {
+    #[serde(default = "default_disposal_method")]
+    pub disposal_method: String,
+    #[serde(default)]
+    pub disposal_value_usd: Option<f64>,
+    #[serde(default)]
+    pub recipient: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default = "default_true_bool")]
+    pub move_to_trash: bool,
+}
+
+fn default_disposal_method() -> String {
+    "trash".into()
+}
+fn default_true_bool() -> bool {
+    true
+}
+
+fn summarize_json_hardware(val: &Value, kind: &str) -> String {
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        match kind {
+            "mac" => {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        parts.push(s.trim().to_string());
+                    }
+                } else if let Some(m) = item.get("mac").and_then(|x| x.as_str()) {
+                    if !m.trim().is_empty() {
+                        parts.push(m.trim().to_string());
+                    }
+                }
+            }
+            "storage" => {
+                let model = item.get("model").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let dk = item.get("kind").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let sz = item.get("size_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                let gb = if sz > 0 {
+                    format!("{:.0} GB", sz as f64 / (1024.0 * 1024.0 * 1024.0))
+                } else {
+                    String::new()
+                };
+                let label = [dk, model, gb.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !label.is_empty() {
+                    parts.push(label);
+                }
+            }
+            "monitor" => {
+                let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let port = item.get("port").and_then(|x| x.as_str()).unwrap_or("").trim();
+                if !name.is_empty() {
+                    parts.push(if port.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{name} ({port})")
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join(", ")
+}
+
+pub async fn dispose_agent(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(agent_id): Path<String>,
+    Json(body): Json<DisposeAgentInput>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let row = sqlx::query(
+        "SELECT id, name, hostname, computer_model, serial_number, mac_addresses,
+                cpu_model, gpu_model, ram_detail, storage_drives, monitors,
+                location, notes, custom_fields
+         FROM agents WHERE id = $1",
+    )
+    .bind(&agent_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("device not found".into()))?;
+
+    use sqlx::Row;
+    let hostname: String = row.get::<String, _>("hostname");
+    let name: String = row.get::<String, _>("name");
+    let cf: Value = row.get("custom_fields");
+    let cf_str = |k: &str| -> String {
+        cf.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let model_override = cf_str("model");
+    let computer_model = if !model_override.is_empty() {
+        model_override
+    } else {
+        row.get::<String, _>("computer_model")
+    };
+    let serial_number: String = row.get("serial_number");
+    let mac_address = summarize_json_hardware(&row.get::<Value, _>("mac_addresses"), "mac");
+    let cpu_model: String = row.get("cpu_model");
+    let gpu_model: String = row.get("gpu_model");
+    let ram_detail: String = row.get("ram_detail");
+    let storage_summary = summarize_json_hardware(&row.get::<Value, _>("storage_drives"), "storage");
+    let monitor_summary = summarize_json_hardware(&row.get::<Value, _>("monitors"), "monitor");
+    let location: String = row.get("location");
+    let category = cf_str("categories");
+    let campus = cf_str("campus");
+    let floor = cf_str("floor");
+    let purchase_date = cf_str("purchase_date");
+    let purchase_price_usd = cf_str("price")
+        .replace(['$', ',', ' '], "")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0);
+
+    let method = normalize_disposal_method(&body.disposal_method);
+    let val_usd = body
+        .disposal_value_usd
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = openendpoint_common::now_ms();
+    let eff_hostname = if hostname.trim().is_empty() { name } else { hostname };
+
+    sqlx::query(
+        "INSERT INTO inventory_disposals
+         (id, source_agent_id, hostname, computer_model, serial_number, mac_address,
+          cpu_model, gpu_model, ram_detail, storage_summary, monitor_summary,
+          category, campus, floor, location, purchase_date, purchase_price_usd,
+          disposal_method, disposal_value_usd, recipient, reason, notes, disposed_by, disposed_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)",
+    )
+    .bind(&id)
+    .bind(&agent_id)
+    .bind(&eff_hostname)
+    .bind(&computer_model)
+    .bind(&serial_number)
+    .bind(&mac_address)
+    .bind(&cpu_model)
+    .bind(&gpu_model)
+    .bind(&ram_detail)
+    .bind(&storage_summary)
+    .bind(&monitor_summary)
+    .bind(&category)
+    .bind(&campus)
+    .bind(&floor)
+    .bind(&location)
+    .bind(&purchase_date)
+    .bind(purchase_price_usd)
+    .bind(method)
+    .bind(val_usd)
+    .bind(body.recipient.trim())
+    .bind(body.reason.trim())
+    .bind(body.notes.trim())
+    .bind(&claims.username)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    if body.move_to_trash {
+        sqlx::query("UPDATE agents SET trashed_at = $1, disabled = TRUE WHERE id = $2")
+            .bind(now)
+            .bind(&agent_id)
+            .execute(&state.db)
+            .await?;
+    }
+
+    audit(
+        &state,
+        &claims.username,
+        "inventory.dispose",
+        &format!("{eff_hostname} ({method})"),
+    )
+    .await;
+    state.broadcast(json!({ "type": "agent_deleted", "agent_id": agent_id }));
+    state.broadcast(json!({ "type": "inventory_changed" }));
+    Ok(Json(json!({ "ok": true, "id": id, "disposal_method": method })))
+}
+
+#[derive(Deserialize)]
+pub struct ManualDisposalInput {
+    pub hostname: String,
+    #[serde(default)]
+    pub computer_model: String,
+    #[serde(default)]
+    pub serial_number: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub campus: String,
+    #[serde(default)]
+    pub floor: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub purchase_date: String,
+    #[serde(default)]
+    pub purchase_price_usd: Option<f64>,
+    #[serde(default = "default_disposal_method")]
+    pub disposal_method: String,
+    #[serde(default)]
+    pub disposal_value_usd: Option<f64>,
+    #[serde(default)]
+    pub recipient: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+pub async fn create_manual_disposal(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<ManualDisposalInput>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let hostname = body.hostname.trim();
+    let model = body.computer_model.trim();
+    if hostname.is_empty() && model.is_empty() {
+        return Err(AppError::bad("provide a device hostname or model"));
+    }
+    let method = normalize_disposal_method(&body.disposal_method);
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = openendpoint_common::now_ms();
+    sqlx::query(
+        "INSERT INTO inventory_disposals
+         (id, source_agent_id, hostname, computer_model, serial_number, category,
+          campus, floor, location, purchase_date, purchase_price_usd,
+          disposal_method, disposal_value_usd, recipient, reason, notes, disposed_by, disposed_at)
+         VALUES ($1,NULL,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+    )
+    .bind(&id)
+    .bind(if hostname.is_empty() { model } else { hostname })
+    .bind(model)
+    .bind(body.serial_number.trim())
+    .bind(body.category.trim())
+    .bind(body.campus.trim())
+    .bind(body.floor.trim())
+    .bind(body.location.trim())
+    .bind(body.purchase_date.trim())
+    .bind(body.purchase_price_usd.filter(|v| v.is_finite() && *v >= 0.0))
+    .bind(method)
+    .bind(body.disposal_value_usd.filter(|v| v.is_finite() && *v >= 0.0))
+    .bind(body.recipient.trim())
+    .bind(body.reason.trim())
+    .bind(body.notes.trim())
+    .bind(&claims.username)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    audit(&state, &claims.username, "inventory.dispose_manual", &format!("{hostname} ({method})")).await;
+    state.broadcast(json!({ "type": "inventory_changed" }));
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateDisposalInput {
+    pub disposal_method: Option<String>,
+    pub disposal_value_usd: Option<f64>,
+    pub recipient: Option<String>,
+    pub reason: Option<String>,
+    pub notes: Option<String>,
+}
+
+pub async fn update_disposal(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateDisposalInput>,
+) -> ApiResult<Value> {
+    require_operator(&claims)?;
+    let existing = sqlx::query_as::<_, DisposalRow>(
+        "SELECT * FROM inventory_disposals WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("disposal record not found".into()))?;
+
+    let method = body
+        .disposal_method
+        .as_deref()
+        .map(normalize_disposal_method)
+        .unwrap_or(existing.disposal_method.as_str());
+    let val = body
+        .disposal_value_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or(existing.disposal_value_usd);
+    let recipient = body.recipient.as_deref().map(str::trim).unwrap_or(&existing.recipient);
+    let reason = body.reason.as_deref().map(str::trim).unwrap_or(&existing.reason);
+    let notes = body.notes.as_deref().map(str::trim).unwrap_or(&existing.notes);
+
+    sqlx::query(
+        "UPDATE inventory_disposals
+         SET disposal_method = $1, disposal_value_usd = $2, recipient = $3, reason = $4, notes = $5
+         WHERE id = $6",
+    )
+    .bind(method)
+    .bind(val)
+    .bind(recipient)
+    .bind(reason)
+    .bind(notes)
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
+
+    state.broadcast(json!({ "type": "inventory_changed" }));
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn delete_disposal(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    crate::auth::require_admin(&claims)?;
+    let res = sqlx::query("DELETE FROM inventory_disposals WHERE id = $1")
+        .bind(&id)
+        .execute(&state.db)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("disposal record not found".into()));
+    }
+    audit(&state, &claims.username, "inventory.disposal_delete", &id).await;
+    state.broadcast(json!({ "type": "inventory_changed" }));
+    Ok(Json(json!({ "ok": true })))
+}

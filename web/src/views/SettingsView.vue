@@ -41,7 +41,7 @@ let offLive: (() => void) | undefined
 let fleetTimer: number | undefined
 const uploading = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
-const installOS = ref<'linux' | 'windows'>('linux')
+const installOS = ref<'linux' | 'windows' | 'ad'>('linux')
 const password = reactive({ current: '', next: '', confirm: '' })
 
 // Optional 2FA (Google Authenticator / TOTP) state
@@ -174,6 +174,7 @@ watch(serverLogAutoRefresh, (on) => {
 const form = reactive<Record<string, string>>({
   site_name: 'openendpoint',
   public_url: '',
+  local_server_url: '',
   auto_migrate_agents: 'false',
   agent_auto_update: 'false',
   currency: 'USD',
@@ -230,11 +231,21 @@ const proxySnippet = computed(() => {
   return `# Cloudflare Tunnel (Zero Trust → Tunnels → Public Hostname)\n# Subdomain / Domain: ${domain}\n# Service Type: HTTP\n# Service URL:  localhost:10084`
 })
 
-const repointCommand = computed(() => `openendpoint-agent set-server ${origin.value}`)
+const repointCommand = computed(() => {
+  const local = (form.local_server_url || '').trim()
+  return local
+    ? `openendpoint-agent set-server ${origin.value} --local-server ${local}`
+    : `openendpoint-agent set-server ${origin.value}`
+})
 
 const installCommand = computed(() => {
+  const local = (form.local_server_url || '').trim()
+  if (installOS.value === 'ad') {
+    const localArg = local ? ` -LocalServer "${local}"` : ''
+    return `# 1. Download the GPO startup script to your Domain Controller SYSVOL:\nInvoke-WebRequest "${origin.value}/download/ad-deploy.ps1" -OutFile "\\\\YOURDOMAIN\\NETLOGON\\ad-deploy-openendpoint.ps1"\n\n# 2. In Group Policy Management (gpmc.msc):\n#    Computer Configuration -> Policies -> Windows Settings -> Scripts -> Startup -> PowerShell Scripts\n#    Script Name:       \\\\YOURDOMAIN\\NETLOGON\\ad-deploy-openendpoint.ps1\n#    Script Parameters: -Server "${origin.value}"${localArg} -Key "${enrollmentKey.value}" -TagFromOU`
+  }
   if (installOS.value === 'windows') {
-    return `Invoke-WebRequest "${origin.value}/download/OpenEndpoint-Agent-Setup.exe" -OutFile "$env:TEMP\\OpenEndpoint-Setup.exe"\nStart-Process "$env:TEMP\\OpenEndpoint-Setup.exe" -ArgumentList '--server "${origin.value}" --key "${enrollmentKey.value}"' -Verb RunAs`
+    return `# Standalone .exe setup:\nInvoke-WebRequest "${origin.value}/download/OpenEndpoint-Agent-Setup.exe" -OutFile "$env:TEMP\\OpenEndpoint-Setup.exe"\nStart-Process "$env:TEMP\\OpenEndpoint-Setup.exe" -ArgumentList '--server "${origin.value}" --key "${enrollmentKey.value}"' -Verb RunAs\n\n# Or Enterprise MSI silent install:\nmsiexec /i OpenEndpoint-Agent-Setup.msi /qn SERVER_URL="${origin.value}" ENROLL_KEY="${enrollmentKey.value}"`
   }
   return `curl -fsSL ${origin.value}/download/install.sh | sudo sh -s -- --server ${origin.value} --key ${enrollmentKey.value}`
 })
@@ -802,7 +813,11 @@ onBeforeUnmount(() => {
           <div class="card-body form-grid">
             <div class="form-row">
               <div class="field"><label class="label">Site name</label><input v-model="form.site_name" class="input" /></div>
-              <div class="field"><label class="label">Currency</label><select v-model="form.currency" class="select"><option value="USD">USD — US dollar ($)</option><option value="KHR">KHR — Khmer Riel (៛)</option><option value="EUR">EUR — Euro (€)</option><option value="GBP">GBP — Pound sterling (£)</option><option value="JPY">JPY — Yen (¥)</option><option value="CAD">CAD — Canadian dollar (C$)</option><option value="AUD">AUD — Australian dollar (A$)</option></select></div>
+              <div class="field">
+                <label class="label">Electricity currency</label>
+                <select v-model="form.currency" class="select"><option value="USD">USD — US dollar ($)</option><option value="KHR">KHR — Khmer Riel (៛)</option><option value="EUR">EUR — Euro (€)</option><option value="GBP">GBP — Pound sterling (£)</option><option value="JPY">JPY — Yen (¥)</option><option value="CAD">CAD — Canadian dollar (C$)</option><option value="AUD">AUD — Australian dollar (A$)</option></select>
+                <div class="faint" style="font-size: 11px">Used for energy &amp; power cost reports. Inventory device prices are always in USD ($).</div>
+              </div>
             </div>
             <div class="form-row">
               <div class="field"><label class="label">Electricity rate ({{ form.currency }} per kWh)</label><input v-model="form.electricity_rate" class="input" type="number" step="0.0001" min="0" /><div class="faint" style="font-size: 11px">Applied to every dashboard and report cost calculation.</div></div>
@@ -1120,13 +1135,25 @@ onBeforeUnmount(() => {
                   <button
                     class="btn btn-primary"
                     :disabled="saving"
-                    @click="save(['public_url', 'auto_migrate_agents'], 'Public endpoint URL saved')"
+                    @click="save(['public_url', 'local_server_url', 'auto_migrate_agents'], 'Endpoint routing settings saved')"
                   >
                     Save
                   </button>
                 </div>
                 <div class="faint" style="font-size: 11.5px; margin-top: 4px">
                   Leave empty to use the browser's current URL (<code>{{ origin }}</code>). When set, all install scripts and deploy commands use this URL automatically.
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="label">Local LAN Server URL (optional smart failover)</label>
+                <input
+                  v-model="form.local_server_url"
+                  class="input mono"
+                  placeholder="http://192.168.1.50:10084"
+                />
+                <div class="faint" style="font-size: 11.5px; margin-top: 4px">
+                  Zero-overhead dual-route failover: when on the local network, agents connect directly via LAN IP; if the local IP is unreachable (e.g. laptop off-site), agents instantly switch to the HTTPS URL above and only re-check LAN once every 5 minutes (paused while gaming).
                 </div>
               </div>
 
@@ -1195,13 +1222,15 @@ onBeforeUnmount(() => {
               </div>
               <div class="range-pills mb">
                 <button class="range-pill" :class="{ active: installOS === 'linux' }" @click="installOS = 'linux'">Linux</button>
-                <button class="range-pill" :class="{ active: installOS === 'windows' }" @click="installOS = 'windows'">Windows</button>
+                <button class="range-pill" :class="{ active: installOS === 'windows' }" @click="installOS = 'windows'">Windows (.exe / .msi)</button>
+                <button class="range-pill" :class="{ active: installOS === 'ad' }" @click="installOS = 'ad'">Active Directory (GPO)</button>
               </div>
               <div class="code-block">{{ installCommand }}<button class="copy-btn" @click="copyText(installCommand)"><Icon name="copy" :size="14" /></button></div>
               <div class="grid cols-2 mt">
                 <div class="mini-stat"><div class="k">Linux installer</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.sh</div></div>
                 <div class="mini-stat"><div class="k">Windows Setup (.exe)</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.exe</div></div>
                 <div class="mini-stat"><div class="k">Windows Enterprise (.msi)</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/OpenEndpoint-Agent-Setup.msi</div></div>
+                <div class="mini-stat"><div class="k">Active Directory GPO script</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/ad-deploy.ps1</div></div>
                 <div class="mini-stat"><div class="k">Debian package (.deb)</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/openendpoint-agent.deb</div></div>
                 <div class="mini-stat"><div class="k">PowerShell script</div><div class="mono" style="font-size: 11px; word-break: break-all">{{ origin }}/download/install.ps1</div></div>
               </div>

@@ -385,7 +385,10 @@ const gpuSubtitle = computed(() => {
     return `GPU ${g.index}: ${g.name}${g.kind ? ` (${g.kind})` : ''}${tempPart}`
   }
   if (gpus.length > 1) {
-    return `${gpus.length} GPUs (${gpus.map((g) => `GPU ${g.index} ${g.kind || g.vendor}`).join(' + ')})${tempPart}`
+    return `${gpus.map((g) => `GPU ${g.index}: ${g.name}`).join(' + ')}${tempPart}`
+  }
+  if (agent.value?.gpu_model) {
+    return `${agent.value.gpu_model}${tempPart}`
   }
   return `Graphics load${tempPart}`
 })
@@ -776,7 +779,9 @@ onBeforeUnmount(() => {
           <div class="card-head">
             <div>
               <h3 class="card-title">CPU Usage</h3>
-              <p class="card-sub">Processor load · Temp {{ fmtTemp(latest?.cpu_temp_c ?? agent.cpu_temp_c) }}</p>
+              <p class="card-sub">
+                {{ agent.cpu_model || 'Processor load' }} · Temp {{ fmtTemp(latest?.cpu_temp_c ?? agent.cpu_temp_c) }}
+              </p>
             </div>
             <div class="chart-type-pills">
               <button
@@ -805,7 +810,9 @@ onBeforeUnmount(() => {
             <div>
               <h3 class="card-title">RAM Usage</h3>
               <p class="card-sub">
-                {{ agent.mem_total ? `${fmtBytes(agent.mem_used, 1)} of ${fmtBytes(agent.mem_total, 0)}` : 'Memory utilisation' }}
+                <template v-if="agent.ram_detail">{{ agent.ram_detail }}</template>
+                <template v-else>Memory utilisation</template>
+                <template v-if="agent.mem_total"> · {{ fmtBytes(agent.mem_used, 1) }} / {{ fmtBytes(agent.mem_total, 0) }}</template>
               </p>
             </div>
             <div class="chart-type-pills">
@@ -1048,6 +1055,9 @@ onBeforeUnmount(() => {
             <span v-if="totalInternalBytes > 0" class="faint mono" style="font-size: 12px">
               {{ fmtBytes(totalInternalUsedBytes, 1) }} / {{ fmtBytes(totalInternalBytes, 1) }}
             </span>
+            <RouterLink :to="`/tools/remote?agent_id=${id}&mode=quick_fix`" class="btn btn-sm" title="Run disk scan, bad-sector repair, or empty recycle bin">
+              <Icon name="terminal" :size="13" /> Quick Fix
+            </RouterLink>
           </div>
         </div>
 

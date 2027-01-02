@@ -286,6 +286,19 @@ async fn main() -> anyhow::Result<()> {
             post(routes::inventory::bulk_assign),
         )
         .route(
+            "/inventory/disposals",
+            get(routes::inventory::list_disposals).post(routes::inventory::create_manual_disposal),
+        )
+        .route(
+            "/inventory/disposals/{id}",
+            axum::routing::patch(routes::inventory::update_disposal)
+                .delete(routes::inventory::delete_disposal),
+        )
+        .route(
+            "/inventory/agents/{id}/dispose",
+            post(routes::inventory::dispose_agent),
+        )
+        .route(
             "/remote/packages",
             get(routes::remote::list_packages).post(routes::remote::create_package),
         )
