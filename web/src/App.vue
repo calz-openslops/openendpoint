@@ -2,6 +2,7 @@
 import { computed, onMounted } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import AppShell from './components/AppShell.vue'
+import ConfirmHost from './components/ConfirmHost.vue'
 import ToastHost from './components/ToastHost.vue'
 import { api } from './api'
 import { session } from './session'
@@ -41,4 +42,5 @@ window.addEventListener('openendpoint:unauthorized', () => {
   </AppShell>
   <RouterView v-else />
   <ToastHost />
+  <ConfirmHost />
 </template>

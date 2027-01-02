@@ -10,6 +10,7 @@ import { onLive } from '../live'
 import { canOperate } from '../session'
 import { theme } from '../theme'
 import { copyText, toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { relative } from '../utils'
 import type { MapDevice, MapHistoryPoint } from '../types'
 
@@ -388,7 +389,14 @@ function pinUsingBrowserLocation() {
 
 async function clearPin() {
   const d = selectedDevice.value
-  if (!d || !confirm(`Clear saved map location for "${d.name}"?`)) return
+  if (!d) return
+  const ok = await confirmDialog({
+    title: 'Clear Map Pin',
+    message: `Clear saved map location for "${d.name}"?`,
+    confirmText: 'Clear Location',
+    tone: 'warning',
+  })
+  if (!ok) return
   try {
     await api(`/map/devices/${d.id}/location`, { method: 'PATCH', body: { lat: null, lng: null, label: '' } })
     toast('Location pin cleared')

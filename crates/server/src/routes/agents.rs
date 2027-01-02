@@ -30,6 +30,8 @@ pub struct AgentRow {
     pub trashed_by: String,
     pub trash_reason: String,
     pub self_destruct_requested_at: Option<i64>,
+    #[serde(default)]
+    pub disposed_at: Option<i64>,
 }
 
 #[derive(Debug, FromRow, Serialize)]
@@ -158,7 +160,7 @@ LEFT JOIN LATERAL (
 
 pub async fn list_agents(State(state): State<SharedState>) -> ApiResult<Value> {
     let rows = sqlx::query_as::<_, AgentCard>(&format!(
-        "{AGENT_SELECT} WHERE a.trashed_at IS NULL ORDER BY LOWER(a.name)"
+        "{AGENT_SELECT} WHERE a.trashed_at IS NULL AND a.disposed_at IS NULL ORDER BY LOWER(a.name)"
     ))
     .fetch_all(&state.db)
     .await?;
@@ -360,7 +362,7 @@ pub async fn trash_agent(
     let now = openendpoint_common::now_ms();
     let res = sqlx::query(
         "UPDATE agents
-         SET trashed_at = $1, trashed_by = $2, trash_reason = $3, disabled = TRUE, self_destruct_requested_at = NULL
+         SET trashed_at = $1, trashed_by = $2, trash_reason = $3, disabled = TRUE, self_destruct_requested_at = NULL, disposed_at = NULL
          WHERE id = $4",
     )
     .bind(now)
@@ -387,7 +389,7 @@ pub async fn restore_agent(
     require_admin(&claims)?;
     let res = sqlx::query(
         "UPDATE agents
-         SET trashed_at = NULL, trashed_by = '', trash_reason = '', self_destruct_requested_at = NULL, disabled = FALSE
+         SET trashed_at = NULL, trashed_by = '', trash_reason = '', self_destruct_requested_at = NULL, disposed_at = NULL, disabled = FALSE
          WHERE id = $1",
     )
     .bind(&id)

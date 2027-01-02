@@ -266,9 +266,35 @@ pub struct IngestRequest {
     /// Optional GPS / OS Location Services reading from the device (e.g. laptop).
     #[serde(default)]
     pub location: Option<DeviceLocation>,
+    /// Optional scheduled/on-demand snapshot of main installed applications (system/drivers filtered).
+    #[serde(default)]
+    pub installed_software: Option<Vec<InstalledSoftwareItem>>,
     /// Optional update status from a previous self-update.
     #[serde(default)]
     pub update_status: Option<UpdateStatus>,
+}
+
+/// Main installed application detected on an endpoint (excludes OS system components & small drivers).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InstalledSoftwareItem {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub install_date: String,
+    #[serde(default)]
+    pub size_kb: Option<u64>,
+    /// Package/installer type: "msi" | "exe" | "user" | "apt" | "snap" | "flatpak" | "rpm"
+    #[serde(default)]
+    pub source: String,
+    /// Uninstall command or Linux package name used for silent remote removal.
+    #[serde(default)]
+    pub uninstall_cmd: String,
+    /// Windows MSI ProductCode GUID (e.g. `{...}`) when applicable, enabling guaranteed `/qn` uninstall.
+    #[serde(default)]
+    pub product_code: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -415,6 +441,13 @@ pub struct AgentConfig {
     /// zero-overhead LAN-first routing with instant HTTPS failover when away from LAN.
     #[serde(default)]
     pub local_server_url: Option<String>,
+    /// Scheduled installed-software scan interval in minutes (0 = manual on-demand only; default 360 = 6h).
+    #[serde(default = "default_software_scan_mins")]
+    pub software_scan_interval_mins: u64,
+}
+
+fn default_software_scan_mins() -> u64 {
+    360
 }
 
 fn default_interval() -> u64 {
@@ -454,6 +487,7 @@ impl Default for AgentConfig {
             log_tail_lines: 400,
             server_url: None,
             local_server_url: None,
+            software_scan_interval_mins: default_software_scan_mins(),
         }
     }
 }

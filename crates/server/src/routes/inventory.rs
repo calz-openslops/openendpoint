@@ -802,12 +802,15 @@ pub struct DisposalRow {
     pub purchase_date: String,
     pub purchase_price_usd: Option<f64>,
     pub disposal_method: String,
+    pub disposal_status: String,
     pub disposal_value_usd: Option<f64>,
     pub recipient: String,
     pub reason: String,
     pub notes: String,
     pub disposed_by: String,
     pub disposed_at: i64,
+    pub approved_by: String,
+    pub approved_at: Option<i64>,
 }
 
 fn normalize_disposal_method(raw: &str) -> &'static str {
@@ -818,19 +821,34 @@ fn normalize_disposal_method(raw: &str) -> &'static str {
     }
 }
 
+fn normalize_disposal_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pending" | "awaiting_approval" | "waiting" => "pending",
+        _ => "disposed",
+    }
+}
+
 pub async fn list_disposals(State(state): State<SharedState>) -> ApiResult<Value> {
     let rows = sqlx::query_as::<_, DisposalRow>(
-        "SELECT * FROM inventory_disposals ORDER BY disposed_at DESC",
+        "SELECT * FROM inventory_disposals
+         ORDER BY CASE WHEN disposal_status = 'pending' THEN 0 ELSE 1 END, disposed_at DESC",
     )
     .fetch_all(&state.db)
     .await?;
 
+    let mut pending = 0usize;
+    let mut disposed = 0usize;
     let mut donate = 0usize;
     let mut junk_sale = 0usize;
     let mut trash = 0usize;
     let mut purchase_total_usd = 0.0_f64;
     let mut recovered_total_usd = 0.0_f64;
     for r in &rows {
+        if r.disposal_status == "pending" {
+            pending += 1;
+        } else {
+            disposed += 1;
+        }
         match r.disposal_method.as_str() {
             "donate" => donate += 1,
             "junk_sale" => junk_sale += 1,
@@ -852,6 +870,8 @@ pub async fn list_disposals(State(state): State<SharedState>) -> ApiResult<Value
         "disposals": rows,
         "summary": {
             "total": rows.len(),
+            "pending": pending,
+            "disposed": disposed,
             "donate": donate,
             "junk_sale": junk_sale,
             "trash": trash,
@@ -865,6 +885,8 @@ pub async fn list_disposals(State(state): State<SharedState>) -> ApiResult<Value
 pub struct DisposeAgentInput {
     #[serde(default = "default_disposal_method")]
     pub disposal_method: String,
+    #[serde(default = "default_disposal_status")]
+    pub disposal_status: String,
     #[serde(default)]
     pub disposal_value_usd: Option<f64>,
     #[serde(default)]
@@ -873,15 +895,15 @@ pub struct DisposeAgentInput {
     pub reason: String,
     #[serde(default)]
     pub notes: String,
-    #[serde(default = "default_true_bool")]
+    #[serde(default)]
     pub move_to_trash: bool,
 }
 
 fn default_disposal_method() -> String {
     "trash".into()
 }
-fn default_true_bool() -> bool {
-    true
+fn default_disposal_status() -> String {
+    "pending".into()
 }
 
 fn summarize_json_hardware(val: &Value, kind: &str) -> String {
@@ -991,20 +1013,27 @@ pub async fn dispose_agent(
         .filter(|v| v.is_finite() && *v >= 0.0);
 
     let method = normalize_disposal_method(&body.disposal_method);
+    let status = normalize_disposal_status(&body.disposal_status);
     let val_usd = body
         .disposal_value_usd
         .filter(|v| v.is_finite() && *v >= 0.0);
     let id = uuid::Uuid::new_v4().to_string();
     let now = openendpoint_common::now_ms();
     let eff_hostname = if hostname.trim().is_empty() { name } else { hostname };
+    let (approved_by, approved_at): (&str, Option<i64>) = if status == "disposed" {
+        (claims.username.as_str(), Some(now))
+    } else {
+        ("", None)
+    };
 
     sqlx::query(
         "INSERT INTO inventory_disposals
          (id, source_agent_id, hostname, computer_model, serial_number, mac_address,
           cpu_model, gpu_model, ram_detail, storage_summary, monitor_summary,
           category, campus, floor, location, purchase_date, purchase_price_usd,
-          disposal_method, disposal_value_usd, recipient, reason, notes, disposed_by, disposed_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)",
+          disposal_method, disposal_status, disposal_value_usd, recipient, reason, notes,
+          disposed_by, disposed_at, approved_by, approved_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)",
     )
     .bind(&id)
     .bind(&agent_id)
@@ -1024,33 +1053,48 @@ pub async fn dispose_agent(
     .bind(&purchase_date)
     .bind(purchase_price_usd)
     .bind(method)
+    .bind(status)
     .bind(val_usd)
     .bind(body.recipient.trim())
     .bind(body.reason.trim())
     .bind(body.notes.trim())
     .bind(&claims.username)
     .bind(now)
+    .bind(approved_by)
+    .bind(approved_at)
     .execute(&state.db)
     .await?;
 
-    if body.move_to_trash {
-        sqlx::query("UPDATE agents SET trashed_at = $1, disabled = TRUE WHERE id = $2")
-            .bind(now)
+    // Always remove the device completely from Active Inventory as soon as it enters Disposal
+    // (whether Pending approval or Disposed), without putting it in the Trash auto-destruct queue.
+    sqlx::query(
+        "UPDATE agents SET disposed_at = $1, trashed_at = NULL, disabled = TRUE WHERE id = $2",
+    )
+    .bind(now)
+    .bind(&agent_id)
+    .execute(&state.db)
+    .await?;
+
+    // Invalidate cached auth record so the agent sees the disposed state immediately
+    if let Ok(Some((key_hash,))) =
+        sqlx::query_as::<_, (String,)>("SELECT agent_key_hash FROM agents WHERE id = $1")
             .bind(&agent_id)
-            .execute(&state.db)
-            .await?;
+            .fetch_optional(&state.db)
+            .await
+    {
+        state.cache.del(&format!("oe:agent_auth:{key_hash}")).await;
     }
 
     audit(
         &state,
         &claims.username,
         "inventory.dispose",
-        &format!("{eff_hostname} ({method})"),
+        &format!("{eff_hostname} ({method}, {status})"),
     )
     .await;
     state.broadcast(json!({ "type": "agent_deleted", "agent_id": agent_id }));
     state.broadcast(json!({ "type": "inventory_changed" }));
-    Ok(Json(json!({ "ok": true, "id": id, "disposal_method": method })))
+    Ok(Json(json!({ "ok": true, "id": id, "disposal_method": method, "disposal_status": status })))
 }
 
 #[derive(Deserialize)]
@@ -1074,6 +1118,8 @@ pub struct ManualDisposalInput {
     pub purchase_price_usd: Option<f64>,
     #[serde(default = "default_disposal_method")]
     pub disposal_method: String,
+    #[serde(default = "default_disposal_status")]
+    pub disposal_status: String,
     #[serde(default)]
     pub disposal_value_usd: Option<f64>,
     #[serde(default)]
@@ -1096,14 +1142,21 @@ pub async fn create_manual_disposal(
         return Err(AppError::bad("provide a device hostname or model"));
     }
     let method = normalize_disposal_method(&body.disposal_method);
+    let status = normalize_disposal_status(&body.disposal_status);
     let id = uuid::Uuid::new_v4().to_string();
     let now = openendpoint_common::now_ms();
+    let (approved_by, approved_at): (&str, Option<i64>) = if status == "disposed" {
+        (claims.username.as_str(), Some(now))
+    } else {
+        ("", None)
+    };
     sqlx::query(
         "INSERT INTO inventory_disposals
          (id, source_agent_id, hostname, computer_model, serial_number, category,
           campus, floor, location, purchase_date, purchase_price_usd,
-          disposal_method, disposal_value_usd, recipient, reason, notes, disposed_by, disposed_at)
-         VALUES ($1,NULL,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+          disposal_method, disposal_status, disposal_value_usd, recipient, reason, notes,
+          disposed_by, disposed_at, approved_by, approved_at)
+         VALUES ($1,NULL,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
     )
     .bind(&id)
     .bind(if hostname.is_empty() { model } else { hostname })
@@ -1116,23 +1169,158 @@ pub async fn create_manual_disposal(
     .bind(body.purchase_date.trim())
     .bind(body.purchase_price_usd.filter(|v| v.is_finite() && *v >= 0.0))
     .bind(method)
+    .bind(status)
     .bind(body.disposal_value_usd.filter(|v| v.is_finite() && *v >= 0.0))
     .bind(body.recipient.trim())
     .bind(body.reason.trim())
     .bind(body.notes.trim())
     .bind(&claims.username)
     .bind(now)
+    .bind(approved_by)
+    .bind(approved_at)
     .execute(&state.db)
     .await?;
 
-    audit(&state, &claims.username, "inventory.dispose_manual", &format!("{hostname} ({method})")).await;
+    audit(
+        &state,
+        &claims.username,
+        "inventory.dispose_manual",
+        &format!("{hostname} ({method}, {status})"),
+    )
+    .await;
     state.broadcast(json!({ "type": "inventory_changed" }));
-    Ok(Json(json!({ "ok": true, "id": id })))
+    Ok(Json(json!({ "ok": true, "id": id, "disposal_status": status })))
+}
+
+#[derive(Deserialize)]
+pub struct ApproveDisposalInput {
+    #[serde(default)]
+    pub move_to_trash: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+pub async fn approve_disposal(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+    body: Option<Json<ApproveDisposalInput>>,
+) -> ApiResult<Value> {
+    require_operator(&claims)?;
+    let existing = sqlx::query_as::<_, DisposalRow>(
+        "SELECT * FROM inventory_disposals WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("disposal record not found".into()))?;
+
+    let now = openendpoint_common::now_ms();
+    let input = body.map(|b| b.0);
+    let next_notes = input
+        .as_ref()
+        .and_then(|i| i.notes.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.notes);
+
+    sqlx::query(
+        "UPDATE inventory_disposals
+         SET disposal_status = 'disposed', approved_by = $1, approved_at = $2, notes = $3
+         WHERE id = $4",
+    )
+    .bind(&claims.username)
+    .bind(now)
+    .bind(next_notes)
+    .bind(&id)
+    .execute(&state.db)
+    .await?;
+
+    // Keep device cleanly out of Active Inventory via disposed_at (do not move into Trash auto-destruct)
+    if let Some(ref agent_id) = existing.source_agent_id {
+        let _ = sqlx::query(
+            "UPDATE agents SET disposed_at = COALESCE(disposed_at, $1), trashed_at = NULL, disabled = TRUE WHERE id = $2",
+        )
+        .bind(now)
+        .bind(agent_id)
+        .execute(&state.db)
+        .await;
+    }
+
+    audit(
+        &state,
+        &claims.username,
+        "inventory.disposal_approve",
+        &format!("{} ({})", existing.hostname, existing.disposal_method),
+    )
+    .await;
+    state.broadcast(json!({ "type": "inventory_changed" }));
+    Ok(Json(json!({ "ok": true, "disposal_status": "disposed" })))
+}
+
+/// Return a disposed/pending device back into Active Inventory (in case of mistake or device reused).
+pub async fn return_disposal_to_inventory(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    require_operator(&claims)?;
+    let existing = sqlx::query_as::<_, DisposalRow>(
+        "SELECT * FROM inventory_disposals WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("disposal record not found".into()))?;
+
+    let mut restored_agent = false;
+    if let Some(ref agent_id) = existing.source_agent_id {
+        let res = sqlx::query(
+            "UPDATE agents
+             SET disposed_at = NULL, trashed_at = NULL, trashed_by = '', trash_reason = '',
+                 self_destruct_requested_at = NULL, disabled = FALSE
+             WHERE id = $1",
+        )
+        .bind(agent_id)
+        .execute(&state.db)
+        .await?;
+        if res.rows_affected() > 0 {
+            restored_agent = true;
+            if let Ok(Some((key_hash,))) =
+                sqlx::query_as::<_, (String,)>("SELECT agent_key_hash FROM agents WHERE id = $1")
+                    .bind(agent_id)
+                    .fetch_optional(&state.db)
+                    .await
+            {
+                state.cache.del(&format!("oe:agent_auth:{key_hash}")).await;
+            }
+            state.broadcast(json!({ "type": "agent_updated", "agent_id": agent_id }));
+        }
+    }
+
+    sqlx::query("DELETE FROM inventory_disposals WHERE id = $1")
+        .bind(&id)
+        .execute(&state.db)
+        .await?;
+
+    audit(
+        &state,
+        &claims.username,
+        "inventory.disposal_return",
+        &existing.hostname,
+    )
+    .await;
+    state.broadcast(json!({ "type": "inventory_changed" }));
+    Ok(Json(json!({
+        "ok": true,
+        "restored_agent": restored_agent,
+    })))
 }
 
 #[derive(Deserialize)]
 pub struct UpdateDisposalInput {
     pub disposal_method: Option<String>,
+    pub disposal_status: Option<String>,
     pub disposal_value_usd: Option<f64>,
     pub recipient: Option<String>,
     pub reason: Option<String>,
@@ -1159,6 +1347,21 @@ pub async fn update_disposal(
         .as_deref()
         .map(normalize_disposal_method)
         .unwrap_or(existing.disposal_method.as_str());
+    let status = body
+        .disposal_status
+        .as_deref()
+        .map(normalize_disposal_status)
+        .unwrap_or(existing.disposal_status.as_str());
+    let now = openendpoint_common::now_ms();
+    let (approved_by, approved_at): (String, Option<i64>) = if status == "disposed" {
+        if existing.approved_at.is_some() {
+            (existing.approved_by.clone(), existing.approved_at)
+        } else {
+            (claims.username.clone(), Some(now))
+        }
+    } else {
+        (String::new(), None)
+    };
     let val = body
         .disposal_value_usd
         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -1169,10 +1372,14 @@ pub async fn update_disposal(
 
     sqlx::query(
         "UPDATE inventory_disposals
-         SET disposal_method = $1, disposal_value_usd = $2, recipient = $3, reason = $4, notes = $5
-         WHERE id = $6",
+         SET disposal_method = $1, disposal_status = $2, approved_by = $3, approved_at = $4,
+             disposal_value_usd = $5, recipient = $6, reason = $7, notes = $8
+         WHERE id = $9",
     )
     .bind(method)
+    .bind(status)
+    .bind(&approved_by)
+    .bind(approved_at)
     .bind(val)
     .bind(recipient)
     .bind(reason)
@@ -1182,7 +1389,7 @@ pub async fn update_disposal(
     .await?;
 
     state.broadcast(json!({ "type": "inventory_changed" }));
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "disposal_status": status })))
 }
 
 pub async fn delete_disposal(

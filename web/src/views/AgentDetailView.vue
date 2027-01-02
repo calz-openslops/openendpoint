@@ -8,6 +8,7 @@ import EndpointChart from '../components/EndpointChart.vue'
 import StatCard from '../components/StatCard.vue'
 import { api } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { onLive } from '../live'
 import { canOperate, isAdmin } from '../session'
 import { baseOption, lineSeries, timeAxis, valueAxis, tooltipTimeFormatter, getPalette } from '../charts'
@@ -115,7 +116,13 @@ async function loadHardwareHistory(quiet = false) {
 }
 
 async function confirmPendingHw(part: HardwarePart) {
-  if (!confirm(`Archive "${part.part_label}" to permanent hardware history now?`)) return
+  const ok = await confirmDialog({
+    title: 'Archive Hardware Change',
+    message: `Archive "${part.part_label}" to permanent hardware history now?`,
+    confirmText: 'Archive Now',
+    tone: 'primary',
+  })
+  if (!ok) return
   try {
     await api(`/agents/${id.value}/hardware-history/pending/${part.id}/confirm`, { method: 'POST' })
     toast('Archived to hardware history')
@@ -313,7 +320,13 @@ async function toggleDisabled() {
 
 async function removeAgent() {
   if (!agent.value) return
-  if (!confirm(`Move "${agent.value.name}" to the Trash Bin? You can restore it or trigger permanent agent self-destruct from Endpoints → Trash Bin.`)) return
+  const ok = await confirmDialog({
+    title: 'Move Device to Trash',
+    message: `Move "${agent.value.name}" to the Trash Bin? You can restore it or trigger permanent agent self-destruct from Tool 3 → Trash.`,
+    confirmText: 'Move to Trash',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/agents/${id.value}/trash`, { method: 'POST', body: { reason: '' } })
     toast(`Moved "${agent.value.name}" to Trash Bin`)

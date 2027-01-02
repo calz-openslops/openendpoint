@@ -10,6 +10,7 @@ mod power;
 mod remote_exec;
 mod service;
 mod smart;
+mod software;
 mod ui;
 mod update;
 
@@ -171,6 +172,7 @@ async fn main() -> Result<()> {
                 gpu_tdp_w: response.config.gpu_tdp_w,
                 system_base_w: response.config.system_base_w,
                 fps_file: response.config.fps_file,
+                software_scan_interval_mins: response.config.software_scan_interval_mins,
                 state_dir: state_dir.to_string_lossy().to_string(),
             };
             settings.save(&config_path)?;
@@ -418,6 +420,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
             logs: log_items,
             inventory,
             location,
+            installed_software: Some(software::scan_installed_software()),
             update_status: pending_status,
         };
         let response = client.ingest(&payload).await?;
@@ -437,6 +440,8 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
     let mut log_backlog: VecDeque<LogItem> = VecDeque::new();
     let mut next_metrics = Instant::now();
     let mut next_inventory = Instant::now();
+    let mut next_software_scan = Instant::now() + Duration::from_secs(45);
+    let mut force_software_scan = false;
     let mut next_logs = Instant::now() + Duration::from_secs(3);
     let mut next_heartbeat = Instant::now();
     let mut last_error_log: Option<Instant> = None;
@@ -449,6 +454,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         let mut current_metrics: Option<MetricsSample> = None;
         let mut current_inventory = None;
         let mut current_location = None;
+        let mut current_software = None;
 
         if now >= next_hostname_check {
             next_hostname_check = now + Duration::from_secs(60);
@@ -482,6 +488,19 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                 next_inventory = now + Duration::from_secs(1800); // sync hardware inventory & GPS every 30m
             }
         }
+        // Scheduled installed-software scan (default every 6h; deferred during gaming; or on-demand)
+        let sw_due = force_software_scan
+            || (cfg.software_scan_interval_mins > 0 && now >= next_software_scan);
+        if sw_due {
+            if !force_software_scan && collector.is_gaming_active() {
+                next_software_scan = now + Duration::from_secs(300);
+            } else {
+                force_software_scan = false;
+                current_software = Some(software::scan_installed_software());
+                let mins = cfg.software_scan_interval_mins.clamp(15, 10_080);
+                next_software_scan = now + Duration::from_secs(mins * 60);
+            }
+        }
         if now >= next_logs {
             for item in log_collector.collect() {
                 log_backlog.push_back(item);
@@ -495,6 +514,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
         let due = current_metrics.is_some()
             || current_inventory.is_some()
             || current_location.is_some()
+            || current_software.is_some()
             || pending_status.is_some()
             || now >= next_heartbeat;
         if due {
@@ -516,6 +536,7 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                 logs: logs_send.clone(),
                 inventory: current_inventory,
                 location: current_location,
+                installed_software: current_software,
                 update_status: pending_status.clone(),
             };
 
@@ -598,14 +619,17 @@ async fn run_agent(mut cfg: AgentSettings, config_path: PathBuf, once: bool) -> 
                         .sync(&client, &cfg.state_path(), response.active_emergency)
                         .await;
 
-                    // Execute queued admin remote actions (PowerShell/Shell/Lock/Reboot/Isolate/Unisolate)
+                    // Execute queued admin remote actions (PowerShell/Shell/QuickFix/Uninstall/Lock/Reboot/Isolate)
                     for action in response.pending_actions {
-                        remote_exec::run_remote_task(&client, &cfg.state_path(), action).await;
+                        if remote_exec::run_remote_task(&client, &cfg.state_path(), action).await {
+                            force_software_scan = true;
+                        }
                     }
 
                     // Execute queued software deployments
                     for job in response.pending_deployments {
                         remote_exec::run_deploy_task(&client, &cfg.state_path(), job).await;
+                        force_software_scan = true;
                     }
 
                     // Apply push/auto updates from the main UI

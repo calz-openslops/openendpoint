@@ -18,6 +18,8 @@ const router = useRouter()
 const collapsed = ref(readCollapsed())
 const mobileOpen = ref(false)
 const alertCount = ref(0)
+const taskActiveCount = ref(0)
+const taskFailedCount = ref(0)
 const healthInfo = ref<HealthInfo | null>(null)
 let alertTimer: number | undefined
 let offLive: (() => void) | undefined
@@ -54,10 +56,17 @@ function isPathActive(path: string) {
   return route.path === path || route.path.startsWith(path + '/')
 }
 
+const taskBadgeCount = computed(() => (taskActiveCount.value > 0 ? taskActiveCount.value : taskFailedCount.value))
+
 async function loadBadge() {
   try {
-    const data = await api<{ total: number }>('/alerts?status=open&limit=1')
-    alertCount.value = data.total || 0
+    const [alertsRes, tasksRes] = await Promise.all([
+      api<{ total: number }>('/alerts?status=open&limit=1'),
+      api<{ active: number; failed: number }>('/tasks/summary'),
+    ])
+    alertCount.value = alertsRes.total || 0
+    taskActiveCount.value = tasksRes.active || 0
+    taskFailedCount.value = tasksRes.failed || 0
   } catch {
     /* ignore */
   }
@@ -90,7 +99,9 @@ onMounted(() => {
   alertTimer = window.setInterval(loadBadge, 30000)
   startLive()
   offLive = onLive((event) => {
-    if (event.type === 'alert' || event.type === 'alert_updated') loadBadge()
+    if (['alert', 'alert_updated', 'deployments_changed', 'remote_action', 'software_updated', 'agent_updated'].includes(event.type)) {
+      loadBadge()
+    }
   })
 })
 
@@ -150,6 +161,18 @@ onBeforeUnmount(() => {
         <RouterLink to="/endpoints" class="nav-item" :class="{ active: isPathActive('/endpoints') }">
           <Icon name="servers" :size="17" />
           <span>Endpoints</span>
+        </RouterLink>
+        <RouterLink to="/tasks" class="nav-item" :class="{ active: isPathActive('/tasks') }">
+          <Icon name="activity" :size="17" />
+          <span>Tasks</span>
+          <span
+            v-if="taskBadgeCount > 0"
+            class="nav-badge"
+            :class="{ 'nav-badge-info': taskActiveCount > 0 && taskFailedCount === 0 }"
+            :title="taskActiveCount > 0 ? `${taskActiveCount} active/pending task(s)` : `${taskFailedCount} failed task(s)`"
+          >
+            {{ taskBadgeCount > 99 ? '99+' : taskBadgeCount }}
+          </span>
         </RouterLink>
         <RouterLink to="/settings" class="nav-item" :class="{ active: isPathActive('/settings') }">
           <Icon name="settings" :size="17" />

@@ -59,12 +59,26 @@ impl EmergencyController {
     }
 }
 
-/// Execute a queued admin remote command (PowerShell / Shell / Lock / Reboot / Isolate / Unisolate / Display Portal).
-pub async fn run_remote_task(client: &ApiClient, state_dir: &Path, task: AgentRemoteTask) {
+/// Execute a queued admin remote command. Returns `true` when the agent should immediately
+/// send a fresh installed-software scan back to the server (after scan/uninstall).
+pub async fn run_remote_task(client: &ApiClient, state_dir: &Path, task: AgentRemoteTask) -> bool {
     info!(id = %task.id, kind = %task.kind, "executing remote admin action");
+    let mut trigger_sw_scan = false;
     let (ok, output) = match task.kind.as_str() {
         "powershell" | "shell" => run_admin_shell(&task.command).await,
         "quick_fix" => run_quick_fix(&task.command).await,
+        "scan_software" => {
+            trigger_sw_scan = true;
+            let count = crate::software::scan_installed_software().len();
+            (
+                true,
+                format!("Installed software scan completed ({count} main applications detected; syncing to server)."),
+            )
+        }
+        "uninstall_software" => {
+            trigger_sw_scan = true;
+            run_silent_uninstall(&task.command).await
+        }
         "lock" => run_lock().await,
         "reboot" => run_reboot().await,
         "isolate" => apply_network_isolation(client, state_dir).await,
@@ -88,6 +102,7 @@ pub async fn run_remote_task(client: &ApiClient, state_dir: &Path, task: AgentRe
             output,
         })
         .await;
+    trigger_sw_scan
 }
 
 /// Execute a queued direct software deployment via the agent (uploaded installer or silent command).
@@ -883,6 +898,206 @@ Remove-Item -Path {state} -Recurse -Force
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct UninstallPayload {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    uninstall_cmd: String,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    product_code: String,
+}
+
+/// Silently uninstall a detected application on Windows or Linux with strict safety checks.
+async fn run_silent_uninstall(raw_json: &str) -> (bool, String) {
+    let payload: UninstallPayload = match serde_json::from_str(raw_json) {
+        Ok(p) => p,
+        Err(e) => return (false, format!("invalid uninstall payload: {e}")),
+    };
+    let app_name = payload.name.trim();
+    let low_name = app_name.to_ascii_lowercase();
+    let low_cmd = payload.uninstall_cmd.to_ascii_lowercase();
+    if low_name.contains("openendpoint") || low_cmd.contains("openendpoint") {
+        return (
+            false,
+            "refusing to uninstall OpenEndpoint Agent from software list (use Trash -> Delete Forever instead)".into(),
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // 1) MSI ProductCode -> guaranteed silent msiexec /x {GUID} /qn /norestart
+        let guid = if !payload.product_code.trim().is_empty() {
+            Some(payload.product_code.trim().to_string())
+        } else {
+            crate::software::extract_msi_product_code(&payload.uninstall_cmd)
+        };
+        if let Some(code) = guid {
+            let args = vec![
+                "/x".to_string(),
+                code.clone(),
+                "/qn".to_string(),
+                "/norestart".to_string(),
+                "REBOOT=ReallySuppress".to_string(),
+            ];
+            let (ok, out) = run_direct_installer(
+                Path::new("msiexec.exe"),
+                &args,
+                300,
+                Some("MSI Silent Uninstall"),
+            )
+            .await;
+            return (
+                ok,
+                if ok {
+                    format!("Silently uninstalled '{app_name}' (MSI {code}).\n{out}")
+                } else {
+                    format!("MSI silent uninstall failed for '{app_name}':\n{out}")
+                },
+            );
+        }
+
+        // 2) EXE / QuietUninstallString -> parse exe + args and auto-append silent flags when missing
+        let raw_cmd = payload.uninstall_cmd.trim();
+        if raw_cmd.is_empty() {
+            return (false, format!("no uninstall command recorded for '{app_name}'"));
+        }
+        let (exe_path, mut args) = split_windows_command_line(raw_cmd);
+        if exe_path.is_empty() {
+            return (false, format!("could not parse uninstaller path for '{app_name}'"));
+        }
+        let joined_low = args.join(" ").to_ascii_lowercase();
+        let already_silent = joined_low.contains("/qn")
+            || joined_low.contains("/quiet")
+            || joined_low.contains("/verysilent")
+            || joined_low.contains("/silent")
+            || joined_low.contains(" /s")
+            || joined_low == "/s"
+            || joined_low.contains(" -s")
+            || joined_low.contains("--silent")
+            || joined_low.contains("--force-uninstall");
+        if !already_silent {
+            let exe_low = exe_path.to_ascii_lowercase();
+            if exe_low.contains("unins0") {
+                // Inno Setup uninstaller
+                args.push("/VERYSILENT".into());
+                args.push("/SUPPRESSMSGBOXES".into());
+                args.push("/NORESTART".into());
+            } else if exe_low.ends_with("update.exe") && joined_low.contains("--uninstall") {
+                // Squirrel / Electron apps (Discord, Slack, VS Code user, etc.)
+                args.push("-s".into());
+            } else if exe_low.contains("setup.exe") || exe_low.contains("installshield") {
+                args.push("/quiet".into());
+                args.push("/norestart".into());
+            } else {
+                // NSIS & most standard Windows uninstallers accept /S
+                args.push("/S".into());
+            }
+        }
+        let (ok, out) = run_direct_installer(
+            Path::new(&exe_path),
+            &args,
+            300,
+            Some("Silent Uninstaller"),
+        )
+        .await;
+        (
+            ok,
+            if ok {
+                format!("Silently uninstalled '{app_name}'.\n{out}")
+            } else {
+                format!("Silent uninstall failed for '{app_name}' (cmd: {exe_path} {}):\n{out}", args.join(" "))
+            },
+        )
+    }
+
+    #[cfg(not(windows))]
+    {
+        let pkg = payload.uninstall_cmd.trim();
+        if pkg.is_empty()
+            || pkg.len() > 160
+            || !pkg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'_' | b'-' | b':'))
+        {
+            return (false, format!("invalid package identifier '{pkg}'"));
+        }
+        if crate::software::is_filtered_linux_pkg(pkg, "", "") {
+            return (
+                false,
+                format!("refusing to uninstall protected/system package '{pkg}'"),
+            );
+        }
+        let cmd = match payload.source.trim().to_ascii_lowercase().as_str() {
+            "snap" => format!("snap remove --purge '{pkg}' 2>&1"),
+            "flatpak" => format!("flatpak uninstall -y --noninteractive '{pkg}' 2>&1"),
+            "rpm" => format!("(dnf remove -y '{pkg}' || yum remove -y '{pkg}') 2>&1"),
+            _ => format!(
+                "DEBIAN_FRONTEND=noninteractive apt-get remove -y --purge '{pkg}' 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get autoremove -y 2>&1"
+            ),
+        };
+        let (ok, out) = run_admin_shell(&cmd).await;
+        (
+            ok,
+            if ok {
+                format!("Silently uninstalled '{app_name}' ({pkg}).\n{out}")
+            } else {
+                format!("Failed to uninstall '{app_name}' ({pkg}):\n{out}")
+            },
+        )
+    }
+}
+
+#[cfg(windows)]
+fn split_windows_command_line(cmd: &str) -> (String, Vec<String>) {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = rest.find('"') {
+            let exe = rest[..end_q].to_string();
+            let tail = rest[end_q + 1..].trim();
+            return (exe, parse_win_args(tail));
+        }
+    }
+    // Unquoted path that may contain spaces (e.g. C:\Program Files\App\uninstall.exe /S)
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(pos) = low.find(".exe") {
+        let exe = trimmed[..pos + 4].trim().to_string();
+        let tail = trimmed[pos + 4..].trim();
+        return (exe, parse_win_args(tail));
+    }
+    let mut parts = parse_win_args(trimmed);
+    if parts.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let exe = parts.remove(0);
+    (exe, parts)
+}
+
+#[cfg(windows)]
+fn parse_win_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in input.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Built-in, audited native OS quick-fix routines (zero arbitrary injection).

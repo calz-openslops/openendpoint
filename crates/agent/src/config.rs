@@ -33,6 +33,8 @@ pub struct AgentSettings {
     pub system_base_w: f64,
     #[serde(default)]
     pub fps_file: Option<String>,
+    #[serde(default = "default_software_scan_mins")]
+    pub software_scan_interval_mins: u64,
     #[serde(default = "default_state_dir_string")]
     pub state_dir: String,
 }
@@ -43,6 +45,7 @@ fn default_heartbeat() -> u64 { 30 }
 fn default_cpu_tdp() -> f64 { 125.0 }
 fn default_gpu_tdp() -> f64 { 250.0 }
 fn default_base() -> f64 { 45.0 }
+fn default_software_scan_mins() -> u64 { 360 }
 fn default_state_dir_string() -> String { default_state_dir().to_string_lossy().to_string() }
 
 impl AgentSettings {
@@ -159,6 +162,7 @@ impl AgentSettings {
         if cfg.fps_file.is_some() {
             self.fps_file = cfg.fps_file.clone();
         }
+        self.software_scan_interval_mins = cfg.software_scan_interval_mins.min(10_080);
         if let Some(ref local) = cfg.local_server_url {
             let trimmed = local.trim().trim_end_matches('/');
             if trimmed.is_empty() {

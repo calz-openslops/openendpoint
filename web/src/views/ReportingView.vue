@@ -6,6 +6,7 @@ import SeverityBadge from '../components/SeverityBadge.vue'
 import ToolTabs from '../components/ToolTabs.vue'
 import { api, downloadBlob } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { canOperate } from '../session'
 import { findToolById } from '../tools'
 import { fmtBytes, fmtDateTime, fmtDuration, fmtEnergy, fmtNumber, fmtPct, fmtTemp, fmtW, money, relative } from '../utils'
@@ -212,7 +213,13 @@ async function saveTemplate() {
 }
 
 async function deleteTemplate(tpl: ReportTemplate) {
-  if (!confirm(`Delete report "${tpl.name}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Report Template',
+    message: `Delete report "${tpl.name}"?`,
+    confirmText: 'Delete Report',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/reporting/reports/${tpl.id}`, { method: 'DELETE' })
     toast('Report deleted')

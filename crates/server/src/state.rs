@@ -140,6 +140,10 @@ pub async fn agent_config(state: &AppState) -> openendpoint_common::AgentConfig 
         .ok()
         .flatten()
         .map(|s| s.trim().trim_end_matches('/').to_string());
+    c.software_scan_interval_mins =
+        get_u64(state, "software_scan_interval_mins", c.software_scan_interval_mins)
+            .await
+            .min(10_080);
     state.cache.set_json("oe:agent_config", &c, SETTING_TTL_SECS).await;
     c
 }

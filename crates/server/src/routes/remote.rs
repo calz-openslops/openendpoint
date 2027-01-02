@@ -22,6 +22,8 @@ const VALID_ACTIONS: &[&str] = &[
     "isolate",
     "unisolate",
     "quick_fix",
+    "scan_software",
+    "uninstall_software",
 ];
 
 // ---------------------------------------------------------------------------
@@ -902,5 +904,647 @@ pub async fn clear_emergency(
         let _ = send_telegram_text(&st, &tg_text).await;
     });
 
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Installed Software Inventory & Silent Remote Uninstall (Phase 5.3)
+// ---------------------------------------------------------------------------
+
+pub async fn get_installed_software(
+    State(state): State<SharedState>,
+    Path(agent_id): Path<String>,
+) -> ApiResult<Value> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT id, name, hostname, os, installed_software, software_scanned_at
+         FROM agents WHERE id = $1",
+    )
+    .bind(&agent_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("endpoint not found".into()))?;
+
+    let software: Value = row.get("installed_software");
+    let count = software.as_array().map(|a| a.len()).unwrap_or(0);
+    let scan_interval_mins = crate::state::get_u64(&state, "software_scan_interval_mins", 360).await;
+
+    Ok(Json(json!({
+        "agent_id": row.get::<String, _>("id"),
+        "name": row.get::<String, _>("name"),
+        "hostname": row.get::<String, _>("hostname"),
+        "os": row.get::<String, _>("os"),
+        "software": software,
+        "count": count,
+        "scanned_at": row.get::<Option<i64>, _>("software_scanned_at"),
+        "scan_interval_mins": scan_interval_mins,
+    })))
+}
+
+pub async fn trigger_software_scan(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(agent_id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let exists: Option<(String,)> = sqlx::query_as("SELECT name FROM agents WHERE id = $1")
+        .bind(&agent_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((agent_name,)) = exists else {
+        return Err(AppError::NotFound("endpoint not found".into()));
+    };
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = openendpoint_common::now_ms();
+    sqlx::query(
+        "INSERT INTO remote_actions (id, agent_id, kind, status, detail, command, output, created_by, created_at, updated_at)
+         VALUES ($1, $2, 'scan_software', 'queued', 'On-demand installed software scan', '', '', $3, $4, $4)",
+    )
+    .bind(&id)
+    .bind(&agent_id)
+    .bind(&claims.username)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    audit(&state, &claims.username, "remote.scan_software", &agent_name).await;
+    state.broadcast(json!({ "type": "remote_action", "id": id, "agent_id": agent_id, "kind": "scan_software" }));
+    Ok(Json(json!({ "ok": true, "action_id": id })))
+}
+
+#[derive(Deserialize)]
+pub struct UninstallSoftwareInput {
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub uninstall_cmd: String,
+    #[serde(default)]
+    pub product_code: String,
+}
+
+pub async fn uninstall_software(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Path(agent_id): Path<String>,
+    Json(body): Json<UninstallSoftwareInput>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 240 {
+        return Err(AppError::bad("software name is required"));
+    }
+    let low_name = name.to_ascii_lowercase();
+    let low_cmd = body.uninstall_cmd.to_ascii_lowercase();
+    if low_name.contains("openendpoint") || low_cmd.contains("openendpoint") {
+        return Err(AppError::bad(
+            "OpenEndpoint Agent cannot be removed here; use Trash -> Delete Forever instead",
+        ));
+    }
+    if body.uninstall_cmd.trim().is_empty() && body.product_code.trim().is_empty() {
+        return Err(AppError::bad("missing uninstall command or product code"));
+    }
+
+    let exists: Option<(String,)> = sqlx::query_as("SELECT name FROM agents WHERE id = $1")
+        .bind(&agent_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((agent_name,)) = exists else {
+        return Err(AppError::NotFound("endpoint not found".into()));
+    };
+
+    let cmd_json = json!({
+        "name": name,
+        "source": body.source.trim(),
+        "uninstall_cmd": body.uninstall_cmd.trim(),
+        "product_code": body.product_code.trim(),
+    })
+    .to_string();
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = openendpoint_common::now_ms();
+    let detail = format!("Silent uninstall: {name}");
+    sqlx::query(
+        "INSERT INTO remote_actions (id, agent_id, kind, status, detail, command, output, created_by, created_at, updated_at)
+         VALUES ($1, $2, 'uninstall_software', 'queued', $3, $4, '', $5, $6, $6)",
+    )
+    .bind(&id)
+    .bind(&agent_id)
+    .bind(&detail)
+    .bind(&cmd_json)
+    .bind(&claims.username)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    audit(
+        &state,
+        &claims.username,
+        "remote.uninstall_software",
+        &format!("{agent_name}: {name}"),
+    )
+    .await;
+    state.broadcast(json!({
+        "type": "remote_action",
+        "id": id,
+        "agent_id": agent_id,
+        "kind": "uninstall_software",
+    }));
+    Ok(Json(json!({ "ok": true, "action_id": id })))
+}
+
+// ---------------------------------------------------------------------------
+// Unified Task Notifications Center (Phase 5.4)
+// Aggregates Software Deployments, Silent Uninstalls, Remote Actions & Updates
+// ---------------------------------------------------------------------------
+
+fn normalize_task_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "queued" | "pending" => "pending",
+        "running" | "in_progress" | "progress" => "progress",
+        "succeeded" | "completed" | "done" | "ok" => "done",
+        "failed" | "error" => "failed",
+        "cancelled" | "canceled" => "cancelled",
+        _ => "pending",
+    }
+}
+
+fn action_category_and_label(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "uninstall_software" => ("uninstall", "Silent Uninstall"),
+        "scan_software" => ("scan", "Software Scan"),
+        "quick_fix" => ("quick_fix", "Quick Fix"),
+        "isolate" => ("security", "Block Internet"),
+        "unisolate" => ("security", "Restore Internet"),
+        "powershell" => ("remote", "Remote PowerShell"),
+        "shell" => ("remote", "Remote SSH"),
+        "display_portal" => ("remote", "Display Portal"),
+        "reboot" => ("remote", "Reboot"),
+        "lock" => ("remote", "Lock Screen"),
+        _ => ("remote", "Remote Task"),
+    }
+}
+
+pub async fn tasks_summary(State(state): State<SharedState>) -> ApiResult<Value> {
+    let (dep_pending, dep_progress, dep_done, dep_failed): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*) FILTER (WHERE status = 'queued'),
+            COUNT(*) FILTER (WHERE status = 'running'),
+            COUNT(*) FILTER (WHERE status IN ('succeeded', 'completed', 'done')),
+            COUNT(*) FILTER (WHERE status IN ('failed', 'error'))
+         FROM deployment_jobs",
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let (act_pending, act_progress, act_done, act_failed): (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            COUNT(*) FILTER (WHERE status = 'queued'),
+            COUNT(*) FILTER (WHERE status = 'running'),
+            COUNT(*) FILTER (WHERE status IN ('succeeded', 'completed', 'done')),
+            COUNT(*) FILTER (WHERE status IN ('failed', 'error'))
+         FROM remote_actions",
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let (upd_pending,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM agents WHERE pending_update = TRUE AND trashed_at IS NULL AND disposed_at IS NULL",
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let pending = dep_pending + act_pending + upd_pending;
+    let progress = dep_progress + act_progress;
+    let done = dep_done + act_done;
+    let failed = dep_failed + act_failed;
+    let active = pending + progress;
+
+    Ok(Json(json!({
+        "pending": pending,
+        "progress": progress,
+        "done": done,
+        "failed": failed,
+        "active": active,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct TasksQuery {
+    pub status: Option<String>,
+    pub category: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_tasks(
+    State(state): State<SharedState>,
+    Query(q): Query<TasksQuery>,
+) -> ApiResult<Value> {
+    use sqlx::Row;
+    let now = openendpoint_common::now_ms();
+    let interval_secs = crate::state::get_u64(&state, "agent_interval_secs", 10).await;
+    let online_window_ms = ((interval_secs.max(10) * 3).max(45) * 1000) as i64;
+    let limit = q.limit.unwrap_or(150).clamp(10, 400) as usize;
+
+    let dep_rows = sqlx::query(
+        "SELECT j.id, j.package_id, j.package_name, j.agent_id, j.status, j.output,
+                j.created_by, j.created_at, j.updated_at,
+                a.name AS agent_name, a.hostname AS agent_hostname, a.os AS agent_os,
+                a.last_seen AS agent_last_seen, a.disabled AS agent_disabled,
+                (p.id IS NOT NULL) AS package_exists
+         FROM deployment_jobs j
+         LEFT JOIN agents a ON a.id = j.agent_id
+         LEFT JOIN software_packages p ON p.id = j.package_id
+         ORDER BY j.updated_at DESC
+         LIMIT 200",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let act_rows = sqlx::query(
+        "SELECT r.id, r.agent_id, r.kind, r.status, r.detail, r.command, r.output,
+                r.created_by, r.created_at, r.updated_at,
+                a.name AS agent_name, a.hostname AS agent_hostname, a.os AS agent_os,
+                a.last_seen AS agent_last_seen, a.disabled AS agent_disabled
+         FROM remote_actions r
+         LEFT JOIN agents a ON a.id = r.agent_id
+         ORDER BY r.updated_at DESC
+         LIMIT 200",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let upd_rows = sqlx::query(
+        "SELECT id, name, hostname, os, version, last_seen, disabled
+         FROM agents
+         WHERE pending_update = TRUE AND trashed_at IS NULL AND disposed_at IS NULL
+         ORDER BY LOWER(name)",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut all_tasks: Vec<Value> = Vec::with_capacity(dep_rows.len() + act_rows.len() + upd_rows.len());
+
+    for r in dep_rows {
+        let raw_status: String = r.get("status");
+        let status = normalize_task_status(&raw_status);
+        let last_seen: Option<i64> = r.get("agent_last_seen");
+        let disabled: bool = r.get::<Option<bool>, _>("agent_disabled").unwrap_or(false);
+        let agent_online = !disabled && last_seen.map(|ts| now - ts < online_window_ms).unwrap_or(false);
+        let package_exists: bool = r.get("package_exists");
+        let pkg_name: String = r.get("package_name");
+        let output: String = r.get("output");
+        all_tasks.push(json!({
+            "id": r.get::<String, _>("id"),
+            "source": "deployment",
+            "category": "deploy",
+            "kind_label": "Software Deploy",
+            "title": pkg_name,
+            "detail": if status == "pending" && !agent_online {
+                "Waiting for offline endpoint to check in".to_string()
+            } else {
+                "Silent background software deployment".to_string()
+            },
+            "status": status,
+            "raw_status": raw_status,
+            "agent_id": r.get::<Option<String>, _>("agent_id"),
+            "agent_name": r.get::<Option<String>, _>("agent_name"),
+            "agent_hostname": r.get::<Option<String>, _>("agent_hostname"),
+            "agent_os": r.get::<Option<String>, _>("agent_os"),
+            "agent_online": agent_online,
+            "output": output,
+            "created_by": r.get::<String, _>("created_by"),
+            "created_at": r.get::<i64, _>("created_at"),
+            "updated_at": r.get::<i64, _>("updated_at"),
+            "can_retry": (status == "failed" || status == "cancelled") && package_exists,
+            "can_cancel": status == "pending",
+        }));
+    }
+
+    for r in act_rows {
+        let kind: String = r.get("kind");
+        let raw_status: String = r.get("status");
+        let status = normalize_task_status(&raw_status);
+        let (category, kind_label) = action_category_and_label(&kind);
+        let detail: String = r.get("detail");
+        let command: String = r.get("command");
+        let output: String = r.get("output");
+        let last_seen: Option<i64> = r.get("agent_last_seen");
+        let disabled: bool = r.get::<Option<bool>, _>("agent_disabled").unwrap_or(false);
+        let agent_online = !disabled && last_seen.map(|ts| now - ts < online_window_ms).unwrap_or(false);
+        let title = if !detail.trim().is_empty() {
+            detail.clone()
+        } else if !command.trim().is_empty() {
+            command.clone()
+        } else {
+            kind_label.to_string()
+        };
+        all_tasks.push(json!({
+            "id": r.get::<String, _>("id"),
+            "source": "remote_action",
+            "category": category,
+            "kind_label": kind_label,
+            "kind": kind,
+            "title": title,
+            "detail": if status == "pending" && !agent_online {
+                "Waiting for offline endpoint to check in".to_string()
+            } else {
+                command.clone()
+            },
+            "status": status,
+            "raw_status": raw_status,
+            "agent_id": r.get::<Option<String>, _>("agent_id"),
+            "agent_name": r.get::<Option<String>, _>("agent_name"),
+            "agent_hostname": r.get::<Option<String>, _>("agent_hostname"),
+            "agent_os": r.get::<Option<String>, _>("agent_os"),
+            "agent_online": agent_online,
+            "output": output,
+            "created_by": r.get::<String, _>("created_by"),
+            "created_at": r.get::<i64, _>("created_at"),
+            "updated_at": r.get::<i64, _>("updated_at"),
+            "can_retry": status == "failed" || status == "cancelled",
+            "can_cancel": status == "pending",
+        }));
+    }
+
+    for r in upd_rows {
+        let agent_id: String = r.get("id");
+        let name: String = r.get("name");
+        let hostname: String = r.get("hostname");
+        let os: String = r.get("os");
+        let version: String = r.get("version");
+        let last_seen: Option<i64> = r.get("last_seen");
+        let disabled: bool = r.get("disabled");
+        let agent_online = !disabled && last_seen.map(|ts| now - ts < online_window_ms).unwrap_or(false);
+        all_tasks.push(json!({
+            "id": agent_id,
+            "source": "agent_update",
+            "category": "update",
+            "kind_label": "Agent Update",
+            "title": format!("Silent agent update (current v{version})"),
+            "detail": if agent_online {
+                "Queued — installing on next agent check-in".to_string()
+            } else {
+                "Waiting for offline endpoint to check in".to_string()
+            },
+            "status": "pending",
+            "raw_status": "queued",
+            "agent_id": agent_id,
+            "agent_name": name,
+            "agent_hostname": hostname,
+            "agent_os": os,
+            "agent_online": agent_online,
+            "output": "",
+            "created_by": "system",
+            "created_at": last_seen.unwrap_or(now),
+            "updated_at": now,
+            "can_retry": false,
+            "can_cancel": true,
+        }));
+    }
+
+    // Compute unfiltered counts across the fleet task list
+    let mut pending = 0usize;
+    let mut progress = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+    for t in &all_tasks {
+        match t["status"].as_str().unwrap_or("") {
+            "pending" => pending += 1,
+            "progress" => progress += 1,
+            "done" => done += 1,
+            "failed" => failed += 1,
+            "cancelled" => cancelled += 1,
+            _ => {}
+        }
+    }
+
+    // Sort active tasks (progress, pending) first by recency, then finished tasks by updated_at DESC
+    all_tasks.sort_by(|a, b| {
+        let rank = |s: &str| match s {
+            "progress" => 0,
+            "pending" => 1,
+            "failed" => 2,
+            _ => 3,
+        };
+        let ra = rank(a["status"].as_str().unwrap_or(""));
+        let rb = rank(b["status"].as_str().unwrap_or(""));
+        let ta = a["updated_at"].as_i64().unwrap_or(0);
+        let tb = b["updated_at"].as_i64().unwrap_or(0);
+        ra.cmp(&rb).then_with(|| tb.cmp(&ta))
+    });
+
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let cat_filter = q
+        .category
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let filtered: Vec<Value> = all_tasks
+        .into_iter()
+        .filter(|t| {
+            let s_ok = status_filter
+                .as_deref()
+                .map(|sf| t["status"].as_str() == Some(sf))
+                .unwrap_or(true);
+            let c_ok = cat_filter
+                .as_deref()
+                .map(|cf| t["category"].as_str() == Some(cf))
+                .unwrap_or(true);
+            s_ok && c_ok
+        })
+        .take(limit)
+        .collect();
+
+    Ok(Json(json!({
+        "counts": {
+            "pending": pending,
+            "progress": progress,
+            "done": done,
+            "failed": failed,
+            "cancelled": cancelled,
+            "active": pending + progress,
+            "total": pending + progress + done + failed + cancelled,
+        },
+        "tasks": filtered,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct TaskActionInput {
+    pub source: String,
+    pub id: String,
+}
+
+pub async fn retry_task(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<TaskActionInput>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let now = openendpoint_common::now_ms();
+    let msg = format!("Retried by {} — queued for agent", claims.username);
+    match body.source.trim() {
+        "deployment" => {
+            let row: Option<(Option<String>, String)> = sqlx::query_as(
+                "SELECT j.package_id, j.package_name
+                 FROM deployment_jobs j
+                 JOIN software_packages p ON p.id = j.package_id
+                 WHERE j.id = $1 AND j.status IN ('failed', 'error', 'cancelled')",
+            )
+            .bind(&body.id)
+            .fetch_optional(&state.db)
+            .await?;
+            let Some((_, pkg_name)) = row else {
+                return Err(AppError::bad(
+                    "only failed or cancelled deployments whose package still exists can be retried",
+                ));
+            };
+            sqlx::query(
+                "UPDATE deployment_jobs
+                 SET status = 'queued', output = $1, updated_at = $2
+                 WHERE id = $3",
+            )
+            .bind(&msg)
+            .bind(now)
+            .bind(&body.id)
+            .execute(&state.db)
+            .await?;
+            audit(&state, &claims.username, "task.retry.deployment", &pkg_name).await;
+            state.broadcast(json!({ "type": "deployments_changed" }));
+        }
+        "remote_action" => {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "UPDATE remote_actions
+                 SET status = 'queued', output = $1, updated_at = $2
+                 WHERE id = $3 AND status IN ('failed', 'error', 'cancelled')
+                 RETURNING kind, detail",
+            )
+            .bind(&msg)
+            .bind(now)
+            .bind(&body.id)
+            .fetch_optional(&state.db)
+            .await?;
+            let Some((kind, detail)) = row else {
+                return Err(AppError::bad("only failed or cancelled tasks can be retried"));
+            };
+            audit(
+                &state,
+                &claims.username,
+                "task.retry.remote",
+                &format!("{kind}: {detail}"),
+            )
+            .await;
+            state.broadcast(json!({ "type": "remote_action", "id": body.id, "kind": kind }));
+        }
+        _ => return Err(AppError::bad("unsupported task source for retry")),
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn retry_all_failed_tasks(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let now = openendpoint_common::now_ms();
+    let msg = format!("Retried by {} — queued for agent", claims.username);
+
+    let dep_res = sqlx::query(
+        "UPDATE deployment_jobs j
+         SET status = 'queued', output = $1, updated_at = $2
+         FROM software_packages p
+         WHERE j.package_id = p.id AND j.status IN ('failed', 'error')",
+    )
+    .bind(&msg)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let act_res = sqlx::query(
+        "UPDATE remote_actions
+         SET status = 'queued', output = $1, updated_at = $2
+         WHERE status IN ('failed', 'error')",
+    )
+    .bind(&msg)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let total = dep_res.rows_affected() + act_res.rows_affected();
+    audit(
+        &state,
+        &claims.username,
+        "task.retry_all_failed",
+        &format!("{total} tasks re-queued"),
+    )
+    .await;
+    state.broadcast(json!({ "type": "deployments_changed" }));
+    state.broadcast(json!({ "type": "remote_action" }));
+    Ok(Json(json!({ "ok": true, "retried": total })))
+}
+
+pub async fn cancel_task(
+    State(state): State<SharedState>,
+    Extension(claims): Extension<Claims>,
+    Json(body): Json<TaskActionInput>,
+) -> Result<impl IntoResponse, AppError> {
+    require_operator(&claims)?;
+    let now = openendpoint_common::now_ms();
+    match body.source.trim() {
+        "deployment" => {
+            let res = sqlx::query(
+                "UPDATE deployment_jobs
+                 SET status = 'cancelled', output = 'Cancelled by operator', updated_at = $1
+                 WHERE id = $2 AND status = 'queued'",
+            )
+            .bind(now)
+            .bind(&body.id)
+            .execute(&state.db)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Err(AppError::bad("only pending deployments can be cancelled"));
+            }
+            audit(&state, &claims.username, "task.cancel.deployment", &body.id).await;
+            state.broadcast(json!({ "type": "deployments_changed" }));
+        }
+        "remote_action" => {
+            let res = sqlx::query(
+                "UPDATE remote_actions
+                 SET status = 'cancelled', output = 'Cancelled by operator', updated_at = $1
+                 WHERE id = $2 AND status = 'queued'",
+            )
+            .bind(now)
+            .bind(&body.id)
+            .execute(&state.db)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Err(AppError::bad("only pending tasks can be cancelled"));
+            }
+            audit(&state, &claims.username, "task.cancel.remote", &body.id).await;
+            state.broadcast(json!({ "type": "remote_action", "id": body.id }));
+        }
+        "agent_update" => {
+            let res = sqlx::query(
+                "UPDATE agents SET pending_update = FALSE WHERE id = $1 AND pending_update = TRUE",
+            )
+            .bind(&body.id)
+            .execute(&state.db)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Err(AppError::bad("no pending update for this endpoint"));
+            }
+            audit(&state, &claims.username, "task.cancel.agent_update", &body.id).await;
+            state.broadcast(json!({ "type": "agent_updated", "agent_id": body.id }));
+        }
+        _ => return Err(AppError::bad("unsupported task source")),
+    }
     Ok(Json(json!({ "ok": true })))
 }

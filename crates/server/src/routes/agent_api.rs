@@ -293,9 +293,9 @@ pub async fn ingest(
         }));
     }
 
-    // If the device is sitting in the Trash Bin (not yet permanently deleted), stay quiet:
-    // do not store metrics/logs or fire alerts, only refresh last_seen so Restore/Self-Destruct work.
-    if agent.trashed_at.is_some() {
+    // If the device is sitting in the Trash Bin or Disposal Register (Pending / Disposed), stay quiet:
+    // do not store metrics/logs or fire alerts, only refresh last_seen so Restore / Return to Inventory work seamlessly.
+    if agent.trashed_at.is_some() || agent.disposed_at.is_some() {
         let _ = sqlx::query("UPDATE agents SET last_seen = $1, last_ip = $2, connected_via = $3 WHERE id = $4")
             .bind(now)
             .bind(&client_ip)
@@ -306,7 +306,11 @@ pub async fn ingest(
         return Ok(Json(IngestResponse {
             ok: true,
             server_time: now,
-            message: "endpoint is in trash".into(),
+            message: if agent.disposed_at.is_some() {
+                "endpoint is in disposal register".into()
+            } else {
+                "endpoint is in trash".into()
+            },
             ..Default::default()
         }));
     }
@@ -506,6 +510,23 @@ pub async fn ingest(
         let _ = crate::routes::inventory::apply_rules_for_agent(&state, &agent.id, false).await;
         let _ = crate::routes::hw_history::sync_agent_hardware_parts(&state, &agent.id, true, now)
             .await;
+    }
+
+    // Persist scheduled/on-demand installed software inventory (main apps only; system/drivers filtered)
+    if let Some(ref sw) = body.installed_software {
+        let _ = sqlx::query(
+            "UPDATE agents SET installed_software = $1, software_scanned_at = $2 WHERE id = $3",
+        )
+        .bind(json!(sw))
+        .bind(now)
+        .bind(&agent.id)
+        .execute(&state.db)
+        .await;
+        state.broadcast(json!({
+            "type": "software_updated",
+            "agent_id": agent.id,
+            "count": sw.len(),
+        }));
     }
 
     // Persist latest internal motherboard storage drive health (usage, thermal, lifespan, I/O; excludes USB)

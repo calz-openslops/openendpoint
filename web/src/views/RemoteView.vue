@@ -6,6 +6,7 @@ import Modal from '../components/Modal.vue'
 import ToolTabs from '../components/ToolTabs.vue'
 import { api, apiUpload } from '../api'
 import { toast, copyText } from '../toast'
+import { confirmDialog } from '../confirm'
 import { onLive } from '../live'
 import { canOperate, isAdmin } from '../session'
 import { findToolById } from '../tools'
@@ -44,6 +45,17 @@ interface RemoteAction {
   output: string
   created_by: string
   created_at: number
+}
+
+interface InstalledSoftware {
+  name: string
+  version: string
+  publisher: string
+  install_date: string
+  size_kb: number | null
+  source: string
+  uninstall_cmd: string
+  product_code: string
 }
 
 const QUICK_PS_COMMANDS = [
@@ -145,7 +157,7 @@ const statusFilter = ref('all')
 
 // Active Remote Portal session state
 const activeComputer = ref<Agent | null>(null)
-const portalMode = ref<'powershell' | 'display' | 'quick_fix'>('powershell')
+const portalMode = ref<'powershell' | 'display' | 'quick_fix' | 'software'>('powershell')
 const psInput = ref('')
 const sendingCmd = ref(false)
 const runningFixKey = ref('')
@@ -153,6 +165,16 @@ const displayControl = ref<'view' | 'control'>('control')
 const displayQuality = ref<'auto' | 'balanced' | 'high'>('auto')
 const displayMonitor = ref('all')
 const displaySessionActive = ref(false)
+
+// Installed Software & Silent Uninstall (Phase 5.3)
+const installedApps = ref<InstalledSoftware[]>([])
+const loadingApps = ref(false)
+const appsScannedAt = ref<number | null>(null)
+const appsScanIntervalMins = ref<number>(360)
+const appsSearch = ref('')
+const appsSort = ref<'name' | 'size' | 'date'>('name')
+const scanningApps = ref(false)
+const uninstallingKey = ref('')
 
 let offLive: (() => void) | undefined
 
@@ -198,6 +220,128 @@ const activeQuickFixHistory = computed(() => {
     .filter((a) => a.agent_id === activeComputer.value?.id && a.kind === 'quick_fix')
     .slice(0, 12)
 })
+
+const activeSoftwareHistory = computed(() => {
+  if (!activeComputer.value) return []
+  return actions.value
+    .filter((a) => a.agent_id === activeComputer.value?.id && (a.kind === 'uninstall_software' || a.kind === 'scan_software'))
+    .slice(0, 10)
+})
+
+const filteredApps = computed(() => {
+  const q = appsSearch.value.trim().toLowerCase()
+  const list = installedApps.value.filter((app) => {
+    if (!q) return true
+    return (
+      app.name.toLowerCase().includes(q) ||
+      (app.publisher || '').toLowerCase().includes(q) ||
+      (app.version || '').toLowerCase().includes(q) ||
+      (app.source || '').toLowerCase().includes(q)
+    )
+  })
+  return list.slice().sort((a, b) => {
+    if (appsSort.value === 'size') {
+      return (b.size_kb || 0) - (a.size_kb || 0) || a.name.localeCompare(b.name)
+    }
+    if (appsSort.value === 'date') {
+      return (b.install_date || '').localeCompare(a.install_date || '') || a.name.localeCompare(b.name)
+    }
+    return a.name.localeCompare(b.name)
+  })
+})
+
+function fmtAppSize(sizeKb: number | null) {
+  if (sizeKb == null || sizeKb <= 0) return '—'
+  if (sizeKb >= 1024 * 1024) return `${(sizeKb / (1024 * 1024)).toFixed(2)} GB`
+  if (sizeKb >= 1024) return `${(sizeKb / 1024).toFixed(1)} MB`
+  return `${sizeKb} KB`
+}
+
+function fmtScanSchedule(mins: number) {
+  if (!mins || mins <= 0) return 'Manual scan only'
+  if (mins < 60) return `Auto every ${mins}m`
+  if (mins % 60 === 0) {
+    const h = mins / 60
+    return h === 1 ? 'Auto every 1h' : `Auto every ${h}h`
+  }
+  return `Auto every ${mins}m`
+}
+
+function appSourceLabel(source: string) {
+  const s = (source || '').toLowerCase()
+  if (s === 'msi') return 'MSI'
+  if (s === 'exe') return 'EXE'
+  if (s === 'apt') return 'APT'
+  if (s === 'snap') return 'Snap'
+  if (s === 'flatpak') return 'Flatpak'
+  if (s === 'rpm') return 'RPM'
+  return source ? source.toUpperCase() : 'APP'
+}
+
+async function loadInstalledApps(agentId: string, quiet = false) {
+  if (!quiet) loadingApps.value = true
+  try {
+    const res = await api<{
+      software: InstalledSoftware[]
+      scanned_at: number | null
+      scan_interval_mins: number
+    }>(`/remote/software/${agentId}`)
+    if (activeComputer.value?.id !== agentId) return
+    installedApps.value = Array.isArray(res.software) ? res.software : []
+    appsScannedAt.value = res.scanned_at ?? null
+    appsScanIntervalMins.value = res.scan_interval_mins ?? 360
+  } catch (e: any) {
+    if (!quiet) toast(e?.message || 'Failed to load installed software', 'error')
+  } finally {
+    loadingApps.value = false
+  }
+}
+
+async function scanAppsNow() {
+  if (!activeComputer.value || !operator.value) return
+  scanningApps.value = true
+  try {
+    await api(`/remote/software/${activeComputer.value.id}/scan`, { method: 'POST' })
+    toast(`Software scan queued for ${activeComputer.value.name} — list updates automatically`)
+    await load(true)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to queue software scan', 'error')
+  } finally {
+    scanningApps.value = false
+  }
+}
+
+async function uninstallApp(app: InstalledSoftware) {
+  if (!activeComputer.value || !operator.value) return
+  const target = activeComputer.value
+  const ver = app.version ? ` (v${app.version})` : ''
+  const ok = await confirmDialog({
+    title: 'Uninstall Application',
+    message: `Silently uninstall "${app.name}"${ver} from ${target.name}?\n\nThe agent will run the uninstaller silently in the background and refresh the software list automatically.`,
+    confirmText: 'Uninstall Silently',
+    tone: 'danger',
+  })
+  if (!ok) return
+  const key = `${app.source}:${app.name}:${app.product_code}`
+  uninstallingKey.value = key
+  try {
+    await api(`/remote/software/${target.id}/uninstall`, {
+      method: 'POST',
+      body: {
+        name: app.name,
+        source: app.source,
+        uninstall_cmd: app.uninstall_cmd,
+        product_code: app.product_code,
+      },
+    })
+    toast(`Silent uninstall queued for "${app.name}" on ${target.name}`)
+    await load(true)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to queue silent uninstall', 'error')
+  } finally {
+    uninstallingKey.value = ''
+  }
+}
 
 function isWindows(a: Agent | null | undefined) {
   return (a?.os || '').toLowerCase() === 'windows'
@@ -249,17 +393,36 @@ async function load(quiet = false) {
   }
 }
 
-function openPortal(c: Agent, mode: 'powershell' | 'display' | 'quick_fix') {
+function openPortal(c: Agent, mode: 'powershell' | 'display' | 'quick_fix' | 'software') {
   activeComputer.value = c
   portalMode.value = mode
   displaySessionActive.value = false
   displayMonitor.value = 'all'
+  if (mode === 'software') {
+    appsSearch.value = ''
+    loadInstalledApps(c.id, false)
+  }
   window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function switchPortalMode(mode: 'powershell' | 'display' | 'quick_fix' | 'software') {
+  portalMode.value = mode
+  if (mode === 'software' && activeComputer.value) {
+    loadInstalledApps(activeComputer.value.id, false)
+  }
 }
 
 async function runQuickFix(fix: (typeof QUICK_FIXES)[number]) {
   if (!activeComputer.value || !operator.value) return
-  if (fix.confirm && !confirm(`Run "${fix.title}" on ${activeComputer.value.name}?`)) return
+  if (fix.confirm) {
+    const ok = await confirmDialog({
+      title: fix.title,
+      message: `Run "${fix.title}" on ${activeComputer.value.name}?`,
+      confirmText: 'Run Quick Fix',
+      tone: 'warning',
+    })
+    if (!ok) return
+  }
   runningFixKey.value = fix.key
   try {
     await api('/remote/actions', {
@@ -332,8 +495,14 @@ async function startDisplaySession() {
 
 async function queueAction(agent: Agent, kind: string, detail = '') {
   if (!operator.value) return
-  if (['reboot', 'lock'].includes(kind) && !confirm(`Queue "${kind}" action for ${agent.name}?`)) {
-    return
+  if (['reboot', 'lock'].includes(kind)) {
+    const ok = await confirmDialog({
+      title: kind === 'reboot' ? 'Reboot Endpoint' : 'Lock Screen',
+      message: `Queue "${kind}" action for ${agent.name}?`,
+      confirmText: kind === 'reboot' ? 'Reboot Now' : 'Lock Screen',
+      tone: kind === 'reboot' ? 'danger' : 'warning',
+    })
+    if (!ok) return
   }
   try {
     await api('/remote/actions', {
@@ -374,7 +543,13 @@ async function confirmIsolate() {
 
 async function restoreInternet(agent: Agent) {
   if (!operator.value) return
-  if (!confirm(`Restore full Internet & LAN access on "${agent.name}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Restore Internet Access',
+    message: `Restore full Internet & LAN access on "${agent.name}"?`,
+    confirmText: 'Restore Internet',
+    tone: 'primary',
+  })
+  if (!ok) return
   isolatingId.value = agent.id
   try {
     await api('/remote/unisolate', {
@@ -493,8 +668,14 @@ onMounted(async () => {
   if (qAgent) {
     const found = computers.value.find((c) => c.id === qAgent)
     if (found) {
-      const mode: 'powershell' | 'display' | 'quick_fix' =
-        qMode === 'quick_fix' ? 'quick_fix' : qMode === 'display' ? 'display' : 'powershell'
+      const mode: 'powershell' | 'display' | 'quick_fix' | 'software' =
+        qMode === 'quick_fix'
+          ? 'quick_fix'
+          : qMode === 'software'
+            ? 'software'
+            : qMode === 'display'
+              ? 'display'
+              : 'powershell'
       openPortal(found, mode)
     }
   }
@@ -508,9 +689,18 @@ onMounted(async () => {
         return
       }
     }
+    if (event.type === 'software_updated' && activeComputer.value && event.agent_id === activeComputer.value.id) {
+      loadInstalledApps(activeComputer.value.id, true)
+      return
+    }
     if (['remote_action', 'agent_enrolled', 'agent_updated', 'agent_deleted', 'emergency_broadcast', 'emergency_cleared'].includes(event.type)) {
       clearTimeout(liveReloadTimer)
-      liveReloadTimer = window.setTimeout(() => load(true), 400)
+      liveReloadTimer = window.setTimeout(() => {
+        load(true)
+        if (portalMode.value === 'software' && activeComputer.value && event.agent_id === activeComputer.value.id) {
+          loadInstalledApps(activeComputer.value.id, true)
+        }
+      }, 400)
     }
   })
 })
@@ -585,13 +775,16 @@ onBeforeUnmount(() => {
 
         <div class="card-actions">
           <div class="range-pills">
-            <button class="range-pill" :class="{ active: portalMode === 'powershell' }" @click="portalMode = 'powershell'">
+            <button class="range-pill" :class="{ active: portalMode === 'powershell' }" @click="switchPortalMode('powershell')">
               {{ shellLabel(activeComputer) }}
             </button>
-            <button class="range-pill" :class="{ active: portalMode === 'quick_fix' }" @click="portalMode = 'quick_fix'">
+            <button class="range-pill" :class="{ active: portalMode === 'quick_fix' }" @click="switchPortalMode('quick_fix')">
               Quick Fixes
             </button>
-            <button class="range-pill" :class="{ active: portalMode === 'display' }" @click="portalMode = 'display'">
+            <button class="range-pill" :class="{ active: portalMode === 'software' }" @click="switchPortalMode('software')">
+              Installed Apps
+            </button>
+            <button class="range-pill" :class="{ active: portalMode === 'display' }" @click="switchPortalMode('display')">
               Display Portal
             </button>
           </div>
@@ -708,6 +901,133 @@ onBeforeUnmount(() => {
               <div v-for="entry in activeQuickFixHistory" :key="entry.id" class="ps-entry">
                 <div class="ps-prompt-line">
                   [{{ entry.status.toUpperCase() }}] {{ entry.detail || entry.command }} · {{ fmtDateTime(entry.created_at) }}
+                </div>
+                <div class="ps-resp-line">
+                  {{ entry.output || 'Queued — waiting for agent to report results…' }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Installed Applications & Silent Remote Uninstall -->
+        <div v-else-if="portalMode === 'software'">
+          <div class="toolbar mb" style="gap: 10px; flex-wrap: wrap">
+            <div class="search-box" style="flex: 1; min-width: 220px">
+              <Icon name="search" />
+              <input v-model="appsSearch" class="input" placeholder="Filter by application, publisher, version, or type…" />
+            </div>
+            <select v-model="appsSort" class="select" style="width: 150px">
+              <option value="name">Sort: Name A–Z</option>
+              <option value="size">Sort: Largest</option>
+              <option value="date">Sort: Newest</option>
+            </select>
+            <div class="inline wrap" style="gap: 8px; margin-left: auto">
+              <span class="faint" style="font-size: 12px">
+                <template v-if="appsScannedAt">Scanned {{ relative(appsScannedAt) }}</template>
+                <template v-else>Not scanned yet</template>
+                · {{ fmtScanSchedule(appsScanIntervalMins) }}
+              </span>
+              <RouterLink
+                v-if="admin"
+                to="/settings?tab=monitoring"
+                class="btn btn-sm"
+                title="Change scheduled software scan interval"
+              >
+                Schedule
+              </RouterLink>
+              <button
+                v-if="operator"
+                class="btn btn-sm btn-primary"
+                :disabled="scanningApps"
+                @click="scanAppsNow"
+              >
+                <span v-if="scanningApps" class="spinner"></span>
+                <Icon v-else name="refresh" :size="13" />
+                Scan Now
+              </button>
+            </div>
+          </div>
+
+          <div class="faint mb" style="font-size: 12px; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+            <span>
+              Showing <strong>{{ filteredApps.length }}</strong> of {{ installedApps.length }} main applications
+              ({{ isWindows(activeComputer) ? 'Windows drivers, KBs & runtimes filtered out' : 'Linux core OS libraries & auto-dependencies filtered out' }}).
+            </span>
+            <span>Low-resource scheduled scan · paused automatically during gaming</span>
+          </div>
+
+          <div class="table-wrap" style="border: 1px solid var(--line); border-radius: 10px; max-height: 430px; overflow: auto">
+            <table class="data">
+              <thead>
+                <tr>
+                  <th>Application</th>
+                  <th>Version</th>
+                  <th>Size</th>
+                  <th>Type</th>
+                  <th>Installed</th>
+                  <th v-if="operator" class="right">Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="loadingApps">
+                  <td :colspan="operator ? 6 : 5"><div class="empty"><span class="spinner"></span> Loading installed applications…</div></td>
+                </tr>
+                <tr v-else-if="!filteredApps.length">
+                  <td :colspan="operator ? 6 : 5">
+                    <div class="empty" style="padding: 28px 16px">
+                      <Icon name="layers" />
+                      <div style="font-weight: 600; color: var(--text)">
+                        {{ installedApps.length ? 'No applications match your filter' : 'No software inventory reported yet' }}
+                      </div>
+                      <p style="max-width: 440px; margin: 6px auto 12px">
+                        {{
+                          installedApps.length
+                            ? 'Try clearing your search query.'
+                            : 'Agents automatically report main installed applications on schedule, or click Scan Now to inspect this endpoint immediately.'
+                        }}
+                      </p>
+                      <button v-if="operator && !installedApps.length" class="btn btn-sm btn-primary" :disabled="scanningApps" @click="scanAppsNow">
+                        <Icon name="refresh" :size="13" /> Scan Now
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-for="app in filteredApps" :key="`${app.source}:${app.name}:${app.version}:${app.product_code}`">
+                  <td>
+                    <div class="cell-main">{{ app.name }}</div>
+                    <div v-if="app.publisher" class="cell-sub">{{ app.publisher }}</div>
+                  </td>
+                  <td class="mono faint">{{ app.version || '—' }}</td>
+                  <td class="mono faint nowrap">{{ fmtAppSize(app.size_kb) }}</td>
+                  <td><span class="badge badge-neutral" style="font-size: 10.5px">{{ appSourceLabel(app.source) }}</span></td>
+                  <td class="mono faint nowrap">{{ app.install_date || '—' }}</td>
+                  <td v-if="operator" class="right">
+                    <button
+                      class="btn btn-sm btn-danger"
+                      :disabled="uninstallingKey === `${app.source}:${app.name}:${app.product_code}` || (!app.uninstall_cmd && !app.product_code)"
+                      :title="app.uninstall_cmd || app.product_code ? `Silently uninstall ${app.name}` : 'No uninstall command available'"
+                      @click="uninstallApp(app)"
+                    >
+                      <span v-if="uninstallingKey === `${app.source}:${app.name}:${app.product_code}`" class="spinner"></span>
+                      <Icon v-else name="trash" :size="12" />
+                      Uninstall
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div v-if="activeSoftwareHistory.length" class="ps-console mt">
+            <div class="ps-bar">
+              <span>Software Scan &amp; Uninstall Activity · {{ activeComputer.hostname }}</span>
+              <span>Silent background execution</span>
+            </div>
+            <div class="ps-output" style="max-height: 180px">
+              <div v-for="entry in activeSoftwareHistory" :key="entry.id" class="ps-entry">
+                <div class="ps-prompt-line">
+                  [{{ entry.status.toUpperCase() }}] {{ entry.detail || entry.kind }} · {{ fmtDateTime(entry.created_at) }}
                 </div>
                 <div class="ps-resp-line">
                   {{ entry.output || 'Queued — waiting for agent to report results…' }}
@@ -863,6 +1183,9 @@ onBeforeUnmount(() => {
                   </button>
                   <button class="btn btn-sm" @click="openQuickDeploy(c)">
                     <Icon name="box" :size="13" /> Deploy
+                  </button>
+                  <button class="btn btn-sm" title="View installed applications & silently uninstall" @click="openPortal(c, 'software')">
+                    <Icon name="layers" :size="13" /> Apps
                   </button>
                   <button
                     v-if="operator && c.network_isolated"

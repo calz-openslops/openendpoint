@@ -6,6 +6,7 @@ import Modal from '../components/Modal.vue'
 import { api, apiUpload, downloadBlob } from '../api'
 import { onLive } from '../live'
 import { toast, copyText } from '../toast'
+import { confirmDialog } from '../confirm'
 import { isAdmin, session } from '../session'
 import { fmtBytes, fmtDuration, fmtDateTime, relative, initials, money } from '../utils'
 import type { Agent, AgentVersion, User } from '../types'
@@ -116,7 +117,13 @@ async function loadServerLogs(quiet = false) {
 }
 
 async function clearServerLogs() {
-  if (!confirm('Clear the in-memory OpenEndpoint server log buffer?')) return
+  const ok = await confirmDialog({
+    title: 'Clear System Logs',
+    message: 'Clear the in-memory OpenEndpoint server log buffer?',
+    confirmText: 'Clear Logs',
+    tone: 'warning',
+  })
+  if (!ok) return
   try {
     await api('/settings/logs', { method: 'DELETE' })
     toast('System log buffer cleared')
@@ -183,6 +190,7 @@ const form = reactive<Record<string, string>>({
   alert_cooldown_secs: '600',
   agent_interval_secs: '10',
   agent_log_interval_secs: '60',
+  software_scan_interval_mins: '360',
   default_cpu_tdp_w: '125',
   default_gpu_tdp_w: '250',
   default_system_base_w: '45',
@@ -320,7 +328,13 @@ async function testTelegram() {
 }
 
 async function rotateKey() {
-  if (!confirm('Rotate the enrollment key? New agents will need the new key. Existing agents stay connected.')) return
+  const ok = await confirmDialog({
+    title: 'Rotate Enrollment Key',
+    message: 'Rotate the enrollment key? New agents will need the new key, while existing connected agents remain unaffected.',
+    confirmText: 'Rotate Key',
+    tone: 'warning',
+  })
+  if (!ok) return
   try {
     const data = await api<{ enrollment_key: string }>('/settings/enrollment-key/rotate', { method: 'POST' })
     form.enrollment_key = data.enrollment_key
@@ -426,7 +440,15 @@ async function pushUpdateBatch(mode: 'selected' | 'outdated' | 'all') {
       : mode === 'outdated'
         ? { all_outdated: true }
         : { all: true }
-  if (mode === 'all' && !confirm('Push silent agent update/reinstall to ALL enabled devices?')) return
+  if (mode === 'all') {
+    const ok = await confirmDialog({
+      title: 'Push Update to All Devices',
+      message: 'Push silent agent update/reinstall to ALL enabled devices across the fleet?',
+      confirmText: 'Push to All',
+      tone: 'warning',
+    })
+    if (!ok) return
+  }
   pushingBatch.value = true
   try {
     const res = await api<{ queued: number; message: string }>('/agents/push-update-batch', {
@@ -497,7 +519,13 @@ async function submitUpload() {
 }
 
 async function deleteVersion(version: AgentVersion) {
-  if (!confirm(`Delete ${version.filename}?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Agent Build',
+    message: `Delete stored package "${version.filename}"?`,
+    confirmText: 'Delete',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/versions/${version.id}`, { method: 'DELETE' })
     toast('Build deleted')
@@ -610,7 +638,13 @@ async function toggleUser(user: User) {
 
 async function deleteUser(user: User) {
   if (!admin.value) return
-  if (!confirm(`Delete user "${user.username}"? Their sessions stop working immediately.`)) return
+  const ok = await confirmDialog({
+    title: 'Delete User',
+    message: `Delete user "${user.username}"? Their active sessions will stop working immediately.`,
+    confirmText: 'Delete User',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/users/${user.id}`, { method: 'DELETE' })
     toast('User deleted')
@@ -622,7 +656,13 @@ async function deleteUser(user: User) {
 
 async function resetUser2Fa(user: User) {
   if (!admin.value) return
-  if (!confirm(`Reset Two-Factor Authentication for "${user.username}"? They will be able to sign in with just their password until they re-enable 2FA.`)) return
+  const ok = await confirmDialog({
+    title: 'Reset Two-Factor Authentication',
+    message: `Reset Two-Factor Authentication for "${user.username}"? They will sign in with password only until they re-enable 2FA.`,
+    confirmText: 'Reset 2FA',
+    tone: 'warning',
+  })
+  if (!ok) return
   try {
     await api(`/users/${user.id}/reset-2fa`, { method: 'POST' })
     toast(`2FA reset for ${user.username}`)
@@ -864,7 +904,19 @@ onBeforeUnmount(() => {
               <div class="field"><label class="label">Collect security logs</label><select v-model="form.collect_security_logs" class="select"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
               <div class="field"><label class="label">Collect error logs</label><select v-model="form.collect_error_logs" class="select"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
             </div>
-            <div class="inline between" style="margin-top: 6px"><span class="faint" style="font-size: 12px">Agents apply these values on their next ingest.</span><button class="btn btn-primary" :disabled="saving" @click="save(['agent_interval_secs', 'agent_log_interval_secs', 'default_cpu_tdp_w', 'default_gpu_tdp_w', 'default_system_base_w', 'log_tail_lines', 'fps_file', 'collect_security_logs', 'collect_error_logs'], 'Monitoring defaults saved')">Save monitoring</button></div>
+            <div class="field">
+              <label class="label">Installed software scan schedule</label>
+              <select v-model="form.software_scan_interval_mins" class="select">
+                <option value="0">Manual only (scan on demand from Tool 4)</option>
+                <option value="60">Every 1 hour</option>
+                <option value="180">Every 3 hours</option>
+                <option value="360">Every 6 hours (Recommended)</option>
+                <option value="720">Every 12 hours</option>
+                <option value="1440">Every 24 hours</option>
+              </select>
+              <div class="faint" style="font-size: 11px">Agents scan main applications using native OS APIs (&lt;5 ms, no PowerShell) and automatically defer scans while gaming is active.</div>
+            </div>
+            <div class="inline between" style="margin-top: 6px"><span class="faint" style="font-size: 12px">Agents apply these values on their next ingest.</span><button class="btn btn-primary" :disabled="saving" @click="save(['agent_interval_secs', 'agent_log_interval_secs', 'software_scan_interval_mins', 'default_cpu_tdp_w', 'default_gpu_tdp_w', 'default_system_base_w', 'log_tail_lines', 'fps_file', 'collect_security_logs', 'collect_error_logs'], 'Monitoring defaults saved')">Save monitoring</button></div>
           </div>
         </div>
         <div class="card">

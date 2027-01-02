@@ -5,6 +5,7 @@ import Modal from '../components/Modal.vue'
 import ToolTabs from '../components/ToolTabs.vue'
 import { api } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { canOperate } from '../session'
 import { findToolById } from '../tools'
 import { relative } from '../utils'
@@ -108,7 +109,13 @@ async function toggleRule(r: LogIgnoreRule) {
 }
 
 async function deleteRule(r: LogIgnoreRule) {
-  if (!confirm(`Delete ignore rule "${r.name}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Ignore Rule',
+    message: `Delete ignore rule "${r.name}"?`,
+    confirmText: 'Delete Rule',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/logs/ignores/${r.id}`, { method: 'DELETE' })
     toast('Ignore rule deleted')

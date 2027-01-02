@@ -6,6 +6,7 @@ import Modal from '../components/Modal.vue'
 import ToolTabs from '../components/ToolTabs.vue'
 import { api } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { canOperate } from '../session'
 import { findToolById } from '../tools'
 import type { Agent, LogTemplate } from '../types'
@@ -154,7 +155,13 @@ async function toggleAlert(t: LogTemplate) {
 }
 
 async function removeTemplate(t: LogTemplate) {
-  if (!confirm(`Delete template "${t.title}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Log Template',
+    message: `Delete template "${t.title}"?`,
+    confirmText: 'Delete',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/logs/templates/${t.id}`, { method: 'DELETE' })
     toast('Template deleted')

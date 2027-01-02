@@ -105,7 +105,7 @@ pub async fn dashboard(
     .bind(now - 120_000)
     .fetch_one(&state.db)
     .await?;
-    let total_agents: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM agents WHERE trashed_at IS NULL")
+    let total_agents: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM agents WHERE trashed_at IS NULL AND disposed_at IS NULL")
         .fetch_one(&state.db)
         .await?;
     let open_alerts: (i64,) =

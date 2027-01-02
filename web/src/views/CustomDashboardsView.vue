@@ -7,6 +7,7 @@ import SeverityBadge from '../components/SeverityBadge.vue'
 import ToolTabs from '../components/ToolTabs.vue'
 import { api } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { canOperate } from '../session'
 import { findToolById } from '../tools'
 import { baseOption, lineSeries, timeAxis, valueAxis, tooltipTimeFormatter, getPalette } from '../charts'
@@ -195,7 +196,13 @@ async function saveLayout() {
 
 async function deleteDashboard() {
   if (!activeDashboard.value) return
-  if (!confirm(`Delete dashboard "${activeDashboard.value.name}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Dashboard',
+    message: `Delete custom dashboard "${activeDashboard.value.name}"?`,
+    confirmText: 'Delete Dashboard',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/reporting/dashboards/${activeDashboard.value.id}`, { method: 'DELETE' })
     activeId.value = ''

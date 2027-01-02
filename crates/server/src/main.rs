@@ -295,6 +295,14 @@ async fn main() -> anyhow::Result<()> {
                 .delete(routes::inventory::delete_disposal),
         )
         .route(
+            "/inventory/disposals/{id}/approve",
+            post(routes::inventory::approve_disposal),
+        )
+        .route(
+            "/inventory/disposals/{id}/return",
+            post(routes::inventory::return_disposal_to_inventory),
+        )
+        .route(
             "/inventory/agents/{id}/dispose",
             post(routes::inventory::dispose_agent),
         )
@@ -322,6 +330,18 @@ async fn main() -> anyhow::Result<()> {
             "/remote/actions",
             get(routes::remote::list_actions).post(routes::remote::create_action),
         )
+        .route(
+            "/remote/software/{agent_id}",
+            get(routes::remote::get_installed_software),
+        )
+        .route(
+            "/remote/software/{agent_id}/scan",
+            post(routes::remote::trigger_software_scan),
+        )
+        .route(
+            "/remote/software/{agent_id}/uninstall",
+            post(routes::remote::uninstall_software),
+        )
         .route("/remote/isolate", post(routes::remote::isolate_agent))
         .route("/remote/unisolate", post(routes::remote::unisolate_agent))
         .route(
@@ -332,6 +352,11 @@ async fn main() -> anyhow::Result<()> {
             "/remote/emergency/{id}/clear",
             post(routes::remote::clear_emergency),
         )
+        .route("/tasks", get(routes::remote::list_tasks))
+        .route("/tasks/summary", get(routes::remote::tasks_summary))
+        .route("/tasks/retry", post(routes::remote::retry_task))
+        .route("/tasks/retry-failed", post(routes::remote::retry_all_failed_tasks))
+        .route("/tasks/cancel", post(routes::remote::cancel_task))
         .route(
             "/reporting/reports",
             get(routes::reporting::list_reports).post(routes::reporting::create_report),

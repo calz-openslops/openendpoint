@@ -140,6 +140,12 @@ const router = createRouter({
       meta: { title: 'Endpoint' },
     },
     {
+      path: '/tasks',
+      name: 'tasks',
+      component: () => import('./views/TasksView.vue'),
+      meta: { title: 'Tasks' },
+    },
+    {
       path: '/settings',
       name: 'settings',
       component: () => import('./views/SettingsView.vue'),

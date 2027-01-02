@@ -6,6 +6,7 @@ import Modal from '../components/Modal.vue'
 import ToolTabs from '../components/ToolTabs.vue'
 import { api, apiUpload } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { onLive } from '../live'
 import { canOperate, isAdmin } from '../session'
 import { findToolById } from '../tools'
@@ -249,7 +250,13 @@ async function retryJob(job: DeploymentJob) {
 }
 
 async function deletePackage(pkg: SoftwarePackage) {
-  if (!confirm(`Delete package "${pkg.name}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Software Package',
+    message: `Delete package "${pkg.name}" from the deployment library?`,
+    confirmText: 'Delete Package',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/remote/packages/${pkg.id}`, { method: 'DELETE' })
     toast('Package deleted')

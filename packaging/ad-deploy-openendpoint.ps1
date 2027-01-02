@@ -27,7 +27,7 @@ param(
     [string]$LocalServer = "",
     [string]$MsiPath = "",
     [string]$Tags = "",
-    [string]$MinVersion = "0.4.7",
+    [string]$MinVersion = "0.4.8",
     [string]$CaCert = "",
     [switch]$TagFromOU,
     [switch]$Insecure,

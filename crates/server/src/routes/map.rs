@@ -694,7 +694,7 @@ pub async fn list_map_devices(State(state): State<SharedState>) -> ApiResult<Val
         LEFT JOIN LATERAL (
             SELECT battery_pct FROM metrics WHERE agent_id = a.id ORDER BY ts DESC LIMIT 1
         ) m ON TRUE
-        WHERE a.trashed_at IS NULL
+        WHERE a.trashed_at IS NULL AND a.disposed_at IS NULL
         ORDER BY a.is_missing DESC, LOWER(a.name) ASC
         "#,
     )

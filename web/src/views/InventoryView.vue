@@ -5,9 +5,10 @@ import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import { api, downloadBlob } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { onLive } from '../live'
 import { canOperate, isAdmin } from '../session'
-import { fmtBytes, fmtDateTime, money } from '../utils'
+import { fmtBytes, fmtDateTime, initials, money, relative } from '../utils'
 import type { Agent, InventoryAutoRule, InventoryColumn, MacEntry, MonitorInfo, StorageDrive } from '../types'
 
 interface DisposalRecord {
@@ -29,12 +30,15 @@ interface DisposalRecord {
   purchase_date: string
   purchase_price_usd: number | null
   disposal_method: 'donate' | 'junk_sale' | 'trash' | string
+  disposal_status: 'pending' | 'disposed' | string
   disposal_value_usd: number | null
   recipient: string
   reason: string
   notes: string
   disposed_by: string
   disposed_at: number
+  approved_by: string
+  approved_at: number | null
 }
 
 // Reliable auto-focus directive for inline cell inputs inside v-for
@@ -101,7 +105,7 @@ const READONLY_SOURCES = new Set([
 
 const operator = computed(() => canOperate())
 const admin = computed(() => isAdmin())
-const activeTab = ref<'active' | 'disposal'>('active')
+const activeTab = ref<'active' | 'disposal' | 'trash'>('active')
 const columns = ref<InventoryColumn[]>([])
 const computers = ref<Agent[]>([])
 const rules = ref<InventoryAutoRule[]>([])
@@ -111,10 +115,28 @@ const INVENTORY_CURRENCY = 'USD'
 const initialLoading = ref(true)
 const saveState = ref<'idle' | 'saving' | 'saved'>('idle')
 
+// Multi-row checkbox selection & toolbar Action dropdown (Phase 5.0)
+const selectedIds = ref<string[]>([])
+const actionMenuPos = ref<{ x: number; y: number } | null>(null)
+
+// Trash Bin state (brought right into Tool 3 next to Disposal Register)
+const trashedAgents = ref<Agent[]>([])
+const trashCount = ref(0)
+const loadingTrash = ref(false)
+const autoDestructDays = ref(30)
+const savingPolicy = ref(false)
+const showTrashModal = ref(false)
+const trashReason = ref('')
+const movingToTrash = ref(false)
+const destructTarget = ref<Agent | null>(null)
+const triggeringDestruct = ref(false)
+
 // IT Asset Disposal Register state
 const disposals = ref<DisposalRecord[]>([])
 const disposalSummary = reactive({
   total: 0,
+  pending: 0,
+  disposed: 0,
   donate: 0,
   junk_sale: 0,
   trash: 0,
@@ -122,10 +144,13 @@ const disposalSummary = reactive({
   recovered_total_usd: 0,
 })
 const disposalFilter = ref<'all' | 'donate' | 'junk_sale' | 'trash'>('all')
+const disposalStatusFilter = ref<'all' | 'pending' | 'disposed'>('all')
 const disposalSearch = ref('')
 const showDisposeModal = ref(false)
-const disposeTarget = ref<Agent | null>(null)
+const disposeTargets = ref<Agent[]>([])
 const savingDisposal = ref(false)
+const approvingDisposalId = ref('')
+const returningDisposalId = ref('')
 const disposeForm = reactive({
   hostname: '',
   computer_model: '',
@@ -137,11 +162,12 @@ const disposeForm = reactive({
   purchase_date: '',
   purchase_price_usd: '',
   disposal_method: 'donate' as 'donate' | 'junk_sale' | 'trash',
+  disposal_status: 'pending' as 'pending' | 'disposed',
   disposal_value_usd: '',
   recipient: '',
   reason: '',
   notes: '',
-  move_to_trash: true,
+  move_to_trash: false,
 })
 
 // Clean search, column dropdown filters, and sorting
@@ -458,6 +484,8 @@ const filteredDisposals = computed(() => {
   const q = disposalSearch.value.trim().toLowerCase()
   return disposals.value.filter((d) => {
     if (disposalFilter.value !== 'all' && d.disposal_method !== disposalFilter.value) return false
+    const st = d.disposal_status || 'disposed'
+    if (disposalStatusFilter.value !== 'all' && st !== disposalStatusFilter.value) return false
     if (!q) return true
     return [
       d.hostname,
@@ -470,12 +498,81 @@ const filteredDisposals = computed(() => {
       d.reason,
       d.notes,
       d.disposed_by,
+      d.approved_by,
+      st,
     ]
       .join(' ')
       .toLowerCase()
       .includes(q)
   })
 })
+
+function setDisposeFormStatus(status: 'pending' | 'disposed') {
+  disposeForm.disposal_status = status
+}
+
+async function approveDisposalRecord(d: DisposalRecord) {
+  if (!operator.value) return
+  const ok = await confirmDialog({
+    title: 'Approve Disposal',
+    message: `Approve and mark "${d.hostname || d.computer_model}" as officially Disposed?`,
+    confirmText: 'Approve & Dispose',
+    tone: 'primary',
+  })
+  if (!ok) return
+  approvingDisposalId.value = d.id
+  try {
+    await api(`/inventory/disposals/${d.id}/approve`, { method: 'POST', body: {} })
+    toast(`Approved disposal for "${d.hostname || d.computer_model}"`)
+    await load(false)
+  } catch (e: any) {
+    toast(e?.message || 'Approval failed', 'error')
+  } finally {
+    approvingDisposalId.value = ''
+  }
+}
+
+async function returnDisposalToInventory(d: DisposalRecord) {
+  if (!operator.value) return
+  const label = d.hostname || d.computer_model || 'this device'
+  const ok = await confirmDialog({
+    title: 'Return to Active Inventory',
+    message: `Return "${label}" back to Active Inventory and remove it from the Disposal Register?`,
+    confirmText: 'Return to Inventory',
+    tone: 'primary',
+  })
+  if (!ok) return
+  returningDisposalId.value = d.id
+  try {
+    const res = await api<{ ok: boolean; restored_agent: boolean }>(`/inventory/disposals/${d.id}/return`, {
+      method: 'POST',
+    })
+    toast(
+      res.restored_agent
+        ? `Returned "${label}" back to Active Inventory`
+        : `Removed manual record "${label}" from Disposal Register`,
+    )
+    await Promise.all([load(false), loadTrash(true)])
+  } catch (e: any) {
+    toast(e?.message || 'Could not return device to inventory', 'error')
+  } finally {
+    returningDisposalId.value = ''
+  }
+}
+
+async function reopenDisposalPending(d: DisposalRecord) {
+  if (!admin.value) return
+  try {
+    await api(`/inventory/disposals/${d.id}`, {
+      method: 'PATCH',
+      body: { disposal_status: 'pending' },
+    })
+    toast(`Moved "${d.hostname || d.computer_model}" back to Pending`)
+    await load(false)
+  } catch (e: any) {
+    toast(e?.message || 'Update failed', 'error')
+  }
+}
 
 function disposalMethodLabel(m: string) {
   if (m === 'donate') return 'Donated'
@@ -489,28 +586,198 @@ function disposalMethodClass(m: string) {
   return 'badge-neutral'
 }
 
-function openDisposeAgent(agent: Agent) {
-  disposeTarget.value = agent
-  disposeForm.hostname = agent.hostname || agent.name
-  disposeForm.computer_model = agent.custom_fields?.model || agent.computer_model || ''
-  disposeForm.serial_number = agent.serial_number || ''
-  disposeForm.category = agent.custom_fields?.categories || ''
-  disposeForm.campus = agent.custom_fields?.campus || ''
-  disposeForm.floor = agent.custom_fields?.floor || ''
-  disposeForm.location = agent.location || ''
-  disposeForm.purchase_date = agent.custom_fields?.purchase_date || ''
-  disposeForm.purchase_price_usd = agent.custom_fields?.price || ''
+const selectedAgents = computed(() => {
+  const idSet = new Set(selectedIds.value)
+  return computers.value.filter((a) => idSet.has(a.id))
+})
+
+const allVisibleSelected = computed(
+  () => filteredRows.value.length > 0 && filteredRows.value.every((a) => selectedIds.value.includes(a.id)),
+)
+
+const someVisibleSelected = computed(
+  () => filteredRows.value.some((a) => selectedIds.value.includes(a.id)) && !allVisibleSelected.value,
+)
+
+function toggleSelectAll() {
+  if (allVisibleSelected.value) {
+    const visibleSet = new Set(filteredRows.value.map((a) => a.id))
+    selectedIds.value = selectedIds.value.filter((id) => !visibleSet.has(id))
+  } else {
+    const merged = new Set(selectedIds.value)
+    filteredRows.value.forEach((a) => merged.add(a.id))
+    selectedIds.value = Array.from(merged)
+  }
+}
+
+function toggleSelectRow(agentId: string) {
+  if (selectedIds.value.includes(agentId)) {
+    selectedIds.value = selectedIds.value.filter((id) => id !== agentId)
+  } else {
+    selectedIds.value = [...selectedIds.value, agentId]
+  }
+}
+
+function toggleActionMenu(e: MouseEvent) {
+  e.stopPropagation()
+  menuState.value = null
+  if (actionMenuPos.value) {
+    actionMenuPos.value = null
+    return
+  }
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const menuW = 240
+  const x = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 12))
+  const y = Math.min(rect.bottom + 6, window.innerHeight - 180)
+  actionMenuPos.value = { x, y }
+}
+
+function openActionTrash() {
+  actionMenuPos.value = null
+  if (!selectedAgents.value.length) {
+    toast('Select one or more devices using the checkboxes first', 'error')
+    return
+  }
+  if (!admin.value) {
+    toast('Administrator permission required to move endpoints to Trash', 'error')
+    return
+  }
+  trashReason.value = ''
+  showTrashModal.value = true
+}
+
+function openActionDispose() {
+  actionMenuPos.value = null
+  if (!selectedAgents.value.length) {
+    toast('Select one or more devices using the checkboxes first', 'error')
+    return
+  }
+  openDisposeAgents(selectedAgents.value)
+}
+
+async function confirmMoveSelectedToTrash() {
+  const targets = selectedAgents.value
+  if (!targets.length) return
+  movingToTrash.value = true
+  try {
+    for (const a of targets) {
+      await api(`/agents/${a.id}/trash`, {
+        method: 'POST',
+        body: { reason: trashReason.value.trim() },
+      })
+    }
+    toast(
+      targets.length === 1
+        ? `Moved "${targets[0].hostname || targets[0].name}" to Trash`
+        : `Moved ${targets.length} devices to Trash`,
+    )
+    showTrashModal.value = false
+    selectedIds.value = []
+    await Promise.all([load(false), loadTrash(true)])
+  } catch (e: any) {
+    toast(e?.message || 'Could not move devices to Trash', 'error')
+  } finally {
+    movingToTrash.value = false
+  }
+}
+
+async function loadTrash(quiet = false) {
+  if (!quiet) loadingTrash.value = true
+  try {
+    const res = await api<{ agents: Agent[]; total: number; auto_destruct_days: number }>('/agents/trash')
+    trashedAgents.value = res.agents || []
+    trashCount.value = res.total ?? trashedAgents.value.length
+    autoDestructDays.value = res.auto_destruct_days ?? 30
+  } catch (e: any) {
+    if (!quiet) toast(e?.message || 'Failed to load trash bin', 'error')
+  } finally {
+    loadingTrash.value = false
+  }
+}
+
+function switchTab(next: 'active' | 'disposal' | 'trash') {
+  activeTab.value = next
+  actionMenuPos.value = null
+  if (next === 'trash') loadTrash(false)
+}
+
+async function saveAutoDestructPolicy(days: number) {
+  savingPolicy.value = true
+  try {
+    await api('/settings', { method: 'PATCH', body: { trash_auto_destruct_days: String(days) } })
+    autoDestructDays.value = days
+    toast(days === 0 ? 'Auto self-destruct disabled (manual only)' : `Trashed devices will auto self-destruct after ${days} day(s)`)
+  } catch (e: any) {
+    toast(e?.message || 'Failed to update auto self-destruct policy', 'error')
+  } finally {
+    savingPolicy.value = false
+  }
+}
+
+function autoDestructCountdown(a: Agent): string {
+  if (a.self_destruct_requested_at) return 'Self-Destruct Pending'
+  if (!autoDestructDays.value || !a.trashed_at) return 'Manual only'
+  const dueAt = a.trashed_at + autoDestructDays.value * 86_400_000
+  const leftMs = dueAt - Date.now()
+  if (leftMs <= 0) return 'Queued for auto self-destruct'
+  const days = Math.ceil(leftMs / 86_400_000)
+  return days <= 1 ? 'Auto self-destruct < 24h' : `Auto self-destruct in ${days}d`
+}
+
+async function restoreTrashedAgent(agent: Agent) {
+  try {
+    await api(`/agents/${agent.id}/restore`, { method: 'POST' })
+    toast(`Restored "${agent.hostname || agent.name}" to Active Inventory`)
+    await Promise.all([load(false), loadTrash(true)])
+  } catch (e: any) {
+    toast(e?.message || 'Restore failed', 'error')
+  }
+}
+
+async function triggerSelfDestruct(force = false) {
+  if (!destructTarget.value) return
+  const target = destructTarget.value
+  triggeringDestruct.value = true
+  try {
+    await api(`/agents/${target.id}${force ? '?force=true' : ''}`, { method: 'DELETE' })
+    toast(
+      force
+        ? `Removed "${target.hostname || target.name}" immediately from server`
+        : `Self-destruct armed for "${target.hostname || target.name}" — agent will uninstall itself on next contact`,
+    )
+    destructTarget.value = null
+    await Promise.all([load(false), loadTrash(true)])
+  } catch (e: any) {
+    toast(e?.message || 'Delete failed', 'error')
+  } finally {
+    triggeringDestruct.value = false
+  }
+}
+
+function openDisposeAgents(agents: Agent[]) {
+  disposeTargets.value = [...agents]
+  const first = agents[0]
+  disposeForm.hostname = first?.hostname || first?.name || ''
+  disposeForm.computer_model = first?.custom_fields?.model || first?.computer_model || ''
+  disposeForm.serial_number = first?.serial_number || ''
+  disposeForm.category = first?.custom_fields?.categories || ''
+  disposeForm.campus = first?.custom_fields?.campus || ''
+  disposeForm.floor = first?.custom_fields?.floor || ''
+  disposeForm.location = first?.location || ''
+  disposeForm.purchase_date = first?.custom_fields?.purchase_date || ''
+  disposeForm.purchase_price_usd = first?.custom_fields?.price || ''
   disposeForm.disposal_method = 'donate'
+  disposeForm.disposal_status = 'pending'
   disposeForm.disposal_value_usd = ''
   disposeForm.recipient = ''
   disposeForm.reason = ''
   disposeForm.notes = ''
-  disposeForm.move_to_trash = true
+  disposeForm.move_to_trash = false
   showDisposeModal.value = true
 }
 
 function openManualDisposal() {
-  disposeTarget.value = null
+  disposeTargets.value = []
   disposeForm.hostname = ''
   disposeForm.computer_model = ''
   disposeForm.serial_number = ''
@@ -521,11 +788,12 @@ function openManualDisposal() {
   disposeForm.purchase_date = ''
   disposeForm.purchase_price_usd = ''
   disposeForm.disposal_method = 'donate'
+  disposeForm.disposal_status = 'pending'
   disposeForm.disposal_value_usd = ''
   disposeForm.recipient = ''
   disposeForm.reason = ''
   disposeForm.notes = ''
-  disposeForm.move_to_trash = true
+  disposeForm.move_to_trash = false
   showDisposeModal.value = true
 }
 
@@ -535,19 +803,31 @@ async function submitDisposal() {
     const valUsd = disposeForm.disposal_value_usd.trim()
       ? Number(disposeForm.disposal_value_usd.replace(/[^0-9.]/g, ''))
       : null
-    if (disposeTarget.value) {
-      await api(`/inventory/agents/${disposeTarget.value.id}/dispose`, {
-        method: 'POST',
-        body: {
-          disposal_method: disposeForm.disposal_method,
-          disposal_value_usd: valUsd != null && Number.isFinite(valUsd) ? valUsd : null,
-          recipient: disposeForm.recipient.trim(),
-          reason: disposeForm.reason.trim(),
-          notes: disposeForm.notes.trim(),
-          move_to_trash: disposeForm.move_to_trash,
-        },
-      })
-      toast(`Disposed "${disposeTarget.value.hostname || disposeTarget.value.name}" (${disposalMethodLabel(disposeForm.disposal_method)})`)
+    if (disposeTargets.value.length) {
+      const count = disposeTargets.value.length
+      const perItemVal =
+        valUsd != null && Number.isFinite(valUsd) ? Math.round((valUsd / count) * 100) / 100 : null
+      for (const target of disposeTargets.value) {
+        await api(`/inventory/agents/${target.id}/dispose`, {
+          method: 'POST',
+          body: {
+            disposal_method: disposeForm.disposal_method,
+            disposal_status: disposeForm.disposal_status,
+            disposal_value_usd: perItemVal,
+            recipient: disposeForm.recipient.trim(),
+            reason: disposeForm.reason.trim(),
+            notes: disposeForm.notes.trim(),
+            move_to_trash: disposeForm.move_to_trash,
+          },
+        })
+      }
+      const statusText = disposeForm.disposal_status === 'pending' ? 'Queued for Disposal (Pending Approval)' : `Disposed (${disposalMethodLabel(disposeForm.disposal_method)})`
+      toast(
+        count === 1
+          ? `${statusText}: "${disposeTargets.value[0].hostname || disposeTargets.value[0].name}"`
+          : `${statusText}: ${count} devices`,
+      )
+      selectedIds.value = []
     } else {
       if (!disposeForm.hostname.trim() && !disposeForm.computer_model.trim()) {
         toast('Enter a device hostname or model', 'error')
@@ -569,16 +849,17 @@ async function submitDisposal() {
           purchase_date: disposeForm.purchase_date.trim(),
           purchase_price_usd: origUsd != null && Number.isFinite(origUsd) ? origUsd : null,
           disposal_method: disposeForm.disposal_method,
+          disposal_status: disposeForm.disposal_status,
           disposal_value_usd: valUsd != null && Number.isFinite(valUsd) ? valUsd : null,
           recipient: disposeForm.recipient.trim(),
           reason: disposeForm.reason.trim(),
           notes: disposeForm.notes.trim(),
         },
       })
-      toast('Recorded disposed device')
+      toast(disposeForm.disposal_status === 'pending' ? 'Added to Disposal Register (Pending Approval)' : 'Recorded disposed device')
     }
     showDisposeModal.value = false
-    await load(false)
+    await Promise.all([load(false), loadTrash(true)])
   } catch (e: any) {
     toast(e?.message || 'Disposal failed', 'error')
   } finally {
@@ -588,7 +869,13 @@ async function submitDisposal() {
 
 async function deleteDisposalRecord(d: DisposalRecord) {
   if (!admin.value) return
-  if (!confirm(`Permanently remove disposal record for "${d.hostname || d.computer_model}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Disposal Record',
+    message: `Permanently remove the disposal record for "${d.hostname || d.computer_model}"? This cannot be undone.`,
+    confirmText: 'Delete Record',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/inventory/disposals/${d.id}`, { method: 'DELETE' })
     toast('Disposal record deleted')
@@ -600,7 +887,10 @@ async function deleteDisposalRecord(d: DisposalRecord) {
 
 function exportDisposalCsv() {
   const headers = [
-    'Disposed Date',
+    'Requested Date',
+    'Status',
+    'Approved By',
+    'Approved Date',
     'Method',
     'Hostname',
     'Model',
@@ -617,7 +907,7 @@ function exportDisposalCsv() {
     'Recipient / Buyer',
     'Reason',
     'Notes',
-    'Disposed By',
+    'Requested By',
   ]
   const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`
   const lines = [headers.map(esc).join(',')]
@@ -625,6 +915,9 @@ function exportDisposalCsv() {
     lines.push(
       [
         new Date(d.disposed_at).toISOString().slice(0, 10),
+        d.disposal_status === 'pending' ? 'Pending' : 'Disposed',
+        d.approved_by || '',
+        d.approved_at ? new Date(d.approved_at).toISOString().slice(0, 10) : '',
         disposalMethodLabel(d.disposal_method),
         d.hostname,
         d.computer_model,
@@ -657,13 +950,16 @@ async function load(showSpinner = false) {
   try {
     const [colRes, agRes, ruleRes, dispRes] = await Promise.all([
       api<{ columns: InventoryColumn[] }>('/inventory/columns'),
-      api<{ agents: Agent[] }>('/agents'),
+      api<{ agents: Agent[]; trash_count?: number }>('/agents'),
       api<{ rules: InventoryAutoRule[] }>('/inventory/rules'),
       api<{ disposals: DisposalRecord[]; summary: typeof disposalSummary }>('/inventory/disposals').catch(() => null),
     ])
     columns.value = colRes.columns
     computers.value = agRes.agents
     rules.value = ruleRes.rules
+    if (typeof agRes.trash_count === 'number') trashCount.value = agRes.trash_count
+    const validIds = new Set(computers.value.map((a) => a.id))
+    selectedIds.value = selectedIds.value.filter((id) => validIds.has(id))
     if (dispRes) {
       disposals.value = dispRes.disposals || []
       Object.assign(disposalSummary, dispRes.summary || {})
@@ -766,6 +1062,7 @@ function openColMenu(col: InventoryColumn, e: MouseEvent) {
 
 function closeColMenu() {
   menuState.value = null
+  actionMenuPos.value = null
 }
 
 function sortBy(colKey: string, dir: 'asc' | 'desc') {
@@ -958,7 +1255,13 @@ function onColDragEnd() {
 
 async function removeColumn(col: InventoryColumn) {
   closeColMenu()
-  if (!confirm(`Delete column "${col.label}" from the sheet?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Column',
+    message: `Delete column "${col.label}" from the inventory sheet?`,
+    confirmText: 'Delete Column',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/inventory/columns/${col.id}`, { method: 'DELETE' })
     toast(`Deleted column "${col.label}"`)
@@ -969,7 +1272,13 @@ async function removeColumn(col: InventoryColumn) {
 }
 
 async function resetDefaultColumns() {
-  if (!confirm('Reset columns back to the 16 default columns? Your saved cell values are kept.')) return
+  const ok = await confirmDialog({
+    title: 'Reset Default Columns',
+    message: 'Reset columns back to the 16 default columns? Your saved cell values are kept.',
+    confirmText: 'Reset Columns',
+    tone: 'warning',
+  })
+  if (!ok) return
   try {
     await api('/inventory/columns/reset', { method: 'POST' })
     toast('Default columns restored')
@@ -1082,10 +1391,13 @@ onMounted(() => {
       }
       return
     }
-    if (['agent_enrolled', 'agent_deleted', 'inventory_columns_changed', 'inventory_changed'].includes(event.type)) {
+    if (['agent_enrolled', 'agent_deleted', 'agent_updated', 'inventory_columns_changed', 'inventory_changed'].includes(event.type)) {
       if (editing.value) return
       clearTimeout(syncTimer)
-      syncTimer = window.setTimeout(() => load(false), 1200)
+      syncTimer = window.setTimeout(() => {
+        load(false)
+        if (activeTab.value === 'trash') loadTrash(true)
+      }, 1200)
     }
   })
 })
@@ -1111,7 +1423,7 @@ onBeforeUnmount(() => {
         <button v-if="activeTab === 'disposal' && operator" class="btn btn-primary" @click="openManualDisposal">
           <Icon name="plus" :size="15" /> Record Disposal
         </button>
-        <button class="btn" @click="load(false)"><Icon name="refresh" :size="15" /> Refresh</button>
+        <button class="btn" @click="activeTab === 'trash' ? loadTrash(false) : load(false)"><Icon name="refresh" :size="15" /> Refresh</button>
         <button
           v-if="activeTab === 'active'"
           class="btn btn-primary"
@@ -1121,7 +1433,7 @@ onBeforeUnmount(() => {
           <Icon name="download" :size="15" /> Export CSV
         </button>
         <button
-          v-else
+          v-else-if="activeTab === 'disposal'"
           class="btn"
           :disabled="!filteredDisposals.length"
           @click="exportDisposalCsv"
@@ -1132,11 +1444,22 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="tabs mb">
-      <button class="tab" :class="{ active: activeTab === 'active' }" @click="activeTab = 'active'">
+      <button class="tab" :class="{ active: activeTab === 'active' }" @click="switchTab('active')">
         Active Inventory <span class="faint">({{ computers.length }})</span>
       </button>
-      <button class="tab" :class="{ active: activeTab === 'disposal' }" @click="activeTab = 'disposal'">
+      <button class="tab" :class="{ active: activeTab === 'disposal' }" @click="switchTab('disposal')">
         Disposal Register <span class="faint">({{ disposals.length }})</span>
+        <span
+          v-if="disposalSummary.pending > 0"
+          class="badge badge-warning"
+          style="margin-left: 6px; font-size: 10.5px; padding: 1px 6px"
+        >{{ disposalSummary.pending }} pending</span>
+      </button>
+      <button class="tab" :class="{ active: activeTab === 'trash' }" @click="switchTab('trash')">
+        <Icon name="trash" :size="13" style="margin-right: 5px; vertical-align: -2px" />
+        Trash
+        <span v-if="trashCount > 0" class="badge badge-warning" style="margin-left: 6px; font-size: 10.5px; padding: 1px 6px">{{ trashCount }}</span>
+        <span v-else class="faint" style="margin-left: 4px">(0)</span>
       </button>
     </div>
 
@@ -1217,6 +1540,21 @@ onBeforeUnmount(() => {
           <span v-if="saveState === 'saving'" class="faint" style="font-size: 11.5px">Saving…</span>
           <span v-else-if="saveState === 'saved'" style="font-size: 11.5px; color: var(--accent-ink); font-weight: 600">Saved ✓</span>
 
+          <span v-if="selectedIds.length" class="badge badge-info" style="font-size: 11.5px">
+            {{ selectedIds.length }} selected
+          </span>
+
+          <!-- Action Dropdown (Trash / Disposal) right next to Insert Column -->
+          <button
+            v-if="operator"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': selectedIds.length > 0 }"
+            :title="selectedIds.length ? `Actions for ${selectedIds.length} selected device(s)` : 'Select rows using the checkboxes on the left'"
+            @click="toggleActionMenu($event)"
+          >
+            Action<template v-if="selectedIds.length"> ({{ selectedIds.length }})</template> ▾
+          </button>
+
           <button v-if="operator" class="btn btn-sm btn-primary" @click="openInsertColumn()">
             <Icon name="plus" :size="13" /> Insert Column
           </button>
@@ -1250,6 +1588,20 @@ onBeforeUnmount(() => {
           <thead>
             <tr>
               <th
+                v-if="operator"
+                class="sticky-col"
+                style="width: 36px; min-width: 36px; max-width: 36px; left: 0; text-align: center; padding: 0"
+                title="Select all visible rows"
+              >
+                <input
+                  type="checkbox"
+                  :checked="allVisibleSelected"
+                  :indeterminate="someVisibleSelected"
+                  style="cursor: pointer; accent-color: var(--primary)"
+                  @change="toggleSelectAll"
+                />
+              </th>
+              <th
                 v-for="(col, colIdx) in columns"
                 :key="col.id"
                 :draggable="operator && !isResizing"
@@ -1259,7 +1611,12 @@ onBeforeUnmount(() => {
                   'col-drop-left': dropIndicator?.colId === col.id && dropIndicator.side === 'left',
                   'col-drop-right': dropIndicator?.colId === col.id && dropIndicator.side === 'right',
                 }"
-                :style="{ width: col.width_px + 'px', minWidth: col.width_px + 'px', maxWidth: col.width_px + 'px' }"
+                :style="{
+                  width: col.width_px + 'px',
+                  minWidth: col.width_px + 'px',
+                  maxWidth: col.width_px + 'px',
+                  left: colIdx === 0 ? (operator ? '36px' : '0') : undefined,
+                }"
                 @dragstart="onColDragStart(col, $event)"
                 @dragover="onColDragOver(col, $event)"
                 @drop="onColDrop(col, $event)"
@@ -1281,9 +1638,6 @@ onBeforeUnmount(() => {
                   <div class="gsheet-resize" draggable="false" @mousedown="startResize(col, $event)"></div>
                 </div>
               </th>
-              <th v-if="operator" style="width: 96px; min-width: 96px; text-align: right; padding-right: 10px">
-                <span class="gsheet-th-title">Action</span>
-              </th>
             </tr>
           </thead>
 
@@ -1300,7 +1654,25 @@ onBeforeUnmount(() => {
               </td>
             </tr>
 
-            <tr v-for="(agent, rowIdx) in filteredRows" :key="agent.id">
+            <tr
+              v-for="(agent, rowIdx) in filteredRows"
+              :key="agent.id"
+              :style="selectedIds.includes(agent.id) ? { background: 'color-mix(in srgb, var(--primary) 8%, transparent)' } : undefined"
+            >
+              <td
+                v-if="operator"
+                class="sticky-col"
+                style="width: 36px; min-width: 36px; max-width: 36px; left: 0; text-align: center; padding: 0; vertical-align: middle"
+                @click.stop="toggleSelectRow(agent.id)"
+              >
+                <input
+                  type="checkbox"
+                  :checked="selectedIds.includes(agent.id)"
+                  style="cursor: pointer; accent-color: var(--primary)"
+                  @click.stop
+                  @change="toggleSelectRow(agent.id)"
+                />
+              </td>
               <td
                 v-for="(col, colIdx) in columns"
                 :key="`${agent.id}-${col.id}`"
@@ -1310,7 +1682,11 @@ onBeforeUnmount(() => {
                   'col-drop-left': dropIndicator?.colId === col.id && dropIndicator.side === 'left',
                   'col-drop-right': dropIndicator?.colId === col.id && dropIndicator.side === 'right',
                 }"
-                :style="{ width: col.width_px + 'px', maxWidth: col.width_px + 'px' }"
+                :style="{
+                  width: col.width_px + 'px',
+                  maxWidth: col.width_px + 'px',
+                  left: colIdx === 0 ? (operator ? '36px' : '0') : undefined,
+                }"
                 @dragover="onColDragOver(col, $event)"
                 @drop="onColDrop(col, $event)"
               >
@@ -1363,16 +1739,6 @@ onBeforeUnmount(() => {
                   </template>
                 </div>
               </td>
-              <td v-if="operator" style="text-align: right; padding: 0 8px; vertical-align: middle">
-                <button
-                  class="btn btn-sm"
-                  style="padding: 3px 8px; font-size: 11px"
-                  title="Retire & move this device to Disposal Register (Donate / Sell to Junk / Throw Away)"
-                  @click.stop="openDisposeAgent(agent)"
-                >
-                  Dispose
-                </button>
-              </td>
             </tr>
           </tbody>
         </table>
@@ -1394,11 +1760,26 @@ onBeforeUnmount(() => {
     </template>
 
     <!-- Disposal Register Tab -->
-    <template v-else>
+    <template v-else-if="activeTab === 'disposal'">
       <div class="gsheet-summary">
-        <div class="gsheet-stat">
-          <span class="gsheet-stat-label">Total Disposed</span>
-          <div class="gsheet-stat-val"><span>{{ disposalSummary.total }}</span><span class="gsheet-stat-sub">devices</span></div>
+        <div
+          class="gsheet-stat clickable"
+          :class="{ active: disposalStatusFilter === 'pending' }"
+          @click="disposalStatusFilter = disposalStatusFilter === 'pending' ? 'all' : 'pending'"
+        >
+          <span class="gsheet-stat-label">Pending Approval</span>
+          <div class="gsheet-stat-val">
+            <span :style="disposalSummary.pending > 0 ? { color: 'var(--warn)' } : undefined">{{ disposalSummary.pending }}</span>
+            <span class="gsheet-stat-sub">awaiting release</span>
+          </div>
+        </div>
+        <div
+          class="gsheet-stat clickable"
+          :class="{ active: disposalStatusFilter === 'disposed' }"
+          @click="disposalStatusFilter = disposalStatusFilter === 'disposed' ? 'all' : 'disposed'"
+        >
+          <span class="gsheet-stat-label">Disposed</span>
+          <div class="gsheet-stat-val"><span>{{ disposalSummary.disposed }}</span><span class="gsheet-stat-sub">released</span></div>
         </div>
         <div
           class="gsheet-stat clickable"
@@ -1434,12 +1815,17 @@ onBeforeUnmount(() => {
       <div class="card flush">
         <div class="card-head" style="padding-bottom: 12px">
           <div class="toolbar" style="width: 100%">
-            <div class="search-box" style="max-width: 320px">
+            <div class="search-box" style="max-width: 280px">
               <Icon name="search" />
-              <input v-model="disposalSearch" class="input" placeholder="Search disposed device, model, recipient, reason…" />
+              <input v-model="disposalSearch" class="input" placeholder="Search device, model, recipient, reason…" />
             </div>
             <div class="range-pills">
-              <button class="range-pill" :class="{ active: disposalFilter === 'all' }" @click="disposalFilter = 'all'">All</button>
+              <button class="range-pill" :class="{ active: disposalStatusFilter === 'all' }" @click="disposalStatusFilter = 'all'">All Status</button>
+              <button class="range-pill" :class="{ active: disposalStatusFilter === 'pending' }" @click="disposalStatusFilter = 'pending'">Pending ({{ disposalSummary.pending }})</button>
+              <button class="range-pill" :class="{ active: disposalStatusFilter === 'disposed' }" @click="disposalStatusFilter = 'disposed'">Disposed ({{ disposalSummary.disposed }})</button>
+            </div>
+            <div class="range-pills">
+              <button class="range-pill" :class="{ active: disposalFilter === 'all' }" @click="disposalFilter = 'all'">All Methods</button>
               <button class="range-pill" :class="{ active: disposalFilter === 'donate' }" @click="disposalFilter = 'donate'">Donate</button>
               <button class="range-pill" :class="{ active: disposalFilter === 'junk_sale' }" @click="disposalFilter = 'junk_sale'">Junk Sale</button>
               <button class="range-pill" :class="{ active: disposalFilter === 'trash' }" @click="disposalFilter = 'trash'">Throw Away</button>
@@ -1453,21 +1839,22 @@ onBeforeUnmount(() => {
               <tr>
                 <th>Date</th>
                 <th>Device &amp; Specs</th>
+                <th>Status</th>
                 <th>Method</th>
                 <th>Recipient / Buyer</th>
                 <th class="num">Orig / Salvage (USD)</th>
                 <th>Reason &amp; Notes</th>
-                <th v-if="admin" class="right"></th>
+                <th v-if="operator" class="right">Action</th>
               </tr>
             </thead>
             <tbody>
               <tr v-if="!filteredDisposals.length">
-                <td :colspan="admin ? 7 : 6">
+                <td :colspan="operator ? 8 : 7">
                   <div class="empty">
                     <Icon name="trash" />
                     <div style="font-weight: 600; color: var(--text)">No disposed devices recorded yet</div>
                     <p style="max-width: 440px; margin: 6px auto 12px">
-                      Click <strong>Dispose</strong> on any retired computer in Active Inventory, or use <strong>Record Disposal</strong> to log hardware donated, sold to a junk collector, or thrown away.
+                      Check one or more devices in <strong>Active Inventory</strong> and choose <strong>Action → Disposal</strong>, or click <strong>Record Disposal</strong> to log hardware awaiting approval or already disposed.
                     </p>
                   </div>
                 </td>
@@ -1489,6 +1876,18 @@ onBeforeUnmount(() => {
                   </div>
                 </td>
                 <td>
+                  <template v-if="d.disposal_status === 'pending'">
+                    <span class="badge badge-warning">Pending</span>
+                    <div class="cell-sub">Awaiting approval</div>
+                  </template>
+                  <template v-else>
+                    <span class="badge badge-good">Disposed</span>
+                    <div v-if="d.approved_by" class="cell-sub">
+                      approved by {{ d.approved_by }}<template v-if="d.approved_at"> · {{ relative(d.approved_at) }}</template>
+                    </div>
+                  </template>
+                </td>
+                <td>
                   <span class="badge" :class="disposalMethodClass(d.disposal_method)">
                     {{ disposalMethodLabel(d.disposal_method) }}
                   </span>
@@ -1500,14 +1899,44 @@ onBeforeUnmount(() => {
                     +{{ money(d.disposal_value_usd, INVENTORY_CURRENCY) }}
                   </div>
                 </td>
-                <td style="max-width: 260px">
+                <td style="max-width: 240px">
                   <div style="font-size: 12.5px">{{ d.reason || '—' }}</div>
                   <div v-if="d.notes" class="cell-sub">{{ d.notes }}</div>
                 </td>
-                <td v-if="admin" class="right">
-                  <button class="btn btn-icon btn-sm" title="Remove disposal record" @click="deleteDisposalRecord(d)">
-                    <Icon name="trash" :size="13" />
-                  </button>
+                <td v-if="operator" class="right">
+                  <div class="cell-actions">
+                    <button
+                      v-if="d.disposal_status === 'pending'"
+                      class="btn btn-sm btn-primary"
+                      :disabled="approvingDisposalId === d.id"
+                      title="Approve disposal and mark as Disposed"
+                      @click="approveDisposalRecord(d)"
+                    >
+                      <Icon name="check" :size="13" />
+                      {{ approvingDisposalId === d.id ? 'Approving…' : 'Approve' }}
+                    </button>
+                    <button
+                      v-if="d.source_agent_id"
+                      class="btn btn-sm"
+                      :disabled="returningDisposalId === d.id"
+                      title="Restore this device back into Active Inventory"
+                      @click="returnDisposalToInventory(d)"
+                    >
+                      <Icon name="refresh" :size="13" />
+                      {{ returningDisposalId === d.id ? 'Returning…' : 'Return to Inventory' }}
+                    </button>
+                    <button
+                      v-if="d.disposal_status !== 'pending' && admin"
+                      class="btn btn-sm"
+                      title="Set back to Pending Approval"
+                      @click="reopenDisposalPending(d)"
+                    >
+                      Reopen
+                    </button>
+                    <button v-if="admin" class="btn btn-icon btn-sm" title="Remove disposal record" @click="deleteDisposalRecord(d)">
+                      <Icon name="trash" :size="13" />
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -1516,15 +1945,208 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- Dispose Device / Record Manual Disposal Modal -->
-    <Modal :open="showDisposeModal" :title="disposeTarget ? `Dispose Device · ${disposeTarget.hostname || disposeTarget.name}` : 'Record Disposed Hardware'" @close="showDisposeModal = false">
-      <form class="form-grid" @submit.prevent="submitDisposal">
-        <div v-if="disposeTarget" class="card" style="padding: 10px 12px; background: var(--surface-2); font-size: 12px">
-          <strong>{{ disposeTarget.hostname || disposeTarget.name }}</strong>
-          <span v-if="disposeTarget.computer_model"> · {{ disposeTarget.computer_model }}</span>
-          <div class="faint mt-xs">
-            {{ [disposeTarget.cpu_model, disposeTarget.ram_detail, disposeTarget.location].filter(Boolean).join(' · ') || 'Hardware snapshot will be archived permanently in Disposal Register.' }}
+    <!-- Trash Bin Tab (next to Disposal Register in Tool 3) -->
+    <template v-else-if="activeTab === 'trash'">
+      <div class="card mb" style="padding: 14px 16px">
+        <div class="between wrap" style="gap: 12px">
+          <div>
+            <div style="font-weight: 600; font-size: 13.5px">Auto Self-Destruct Policy</div>
+            <div class="faint" style="font-size: 12px">
+              Devices staying in Trash past this timer automatically receive a self-destruct signal and permanently uninstall the agent on next contact.
+            </div>
           </div>
+          <div class="inline" style="gap: 8px">
+            <select
+              :value="autoDestructDays"
+              class="select"
+              style="width: 190px"
+              :disabled="!admin || savingPolicy"
+              @change="saveAutoDestructPolicy(Number(($event.target as HTMLSelectElement).value))"
+            >
+              <option :value="0">Disabled (Manual only)</option>
+              <option :value="1">After 1 day</option>
+              <option :value="7">After 7 days</option>
+              <option :value="14">After 14 days</option>
+              <option :value="30">After 30 days</option>
+              <option :value="60">After 60 days</option>
+              <option :value="90">After 90 days</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card flush">
+        <div class="table-wrap">
+          <table class="data">
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>Model / OS</th>
+                <th>Moved to Trash</th>
+                <th>Reason</th>
+                <th>Self-Destruct Status</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="loadingTrash">
+                <td colspan="6"><div class="empty"><span class="spinner"></span> Loading trash bin…</div></td>
+              </tr>
+              <tr v-else-if="!trashedAgents.length">
+                <td colspan="6">
+                  <div class="empty">
+                    <Icon name="trash" />
+                    <div style="font-weight: 600; color: var(--text)">Trash bin is empty</div>
+                    <p style="max-width: 440px; margin: 6px auto 0">
+                      Select devices in <strong>Active Inventory</strong> and click <strong>Action → Move to Trash</strong> to retire them safely. From here you can restore them or trigger permanent agent self-destruct.
+                    </p>
+                  </div>
+                </td>
+              </tr>
+              <tr v-for="a in trashedAgents" :key="a.id">
+                <td>
+                  <div class="agent-cell">
+                    <div class="agent-avatar">{{ initials(a.name) }}</div>
+                    <div>
+                      <div class="cell-main">{{ a.name }}</div>
+                      <div class="cell-sub">{{ a.hostname }} · last seen {{ relative(a.last_seen) }}</div>
+                    </div>
+                  </div>
+                </td>
+                <td>
+                  <div class="cell-main">{{ a.computer_model || '—' }}</div>
+                  <div class="cell-sub" style="text-transform: capitalize">{{ a.os }} · {{ a.arch }}</div>
+                </td>
+                <td>
+                  <div>{{ relative(a.trashed_at) }}</div>
+                  <div v-if="a.trashed_by" class="cell-sub">by {{ a.trashed_by }}</div>
+                </td>
+                <td class="muted">{{ a.trash_reason || '—' }}</td>
+                <td>
+                  <span
+                    class="badge"
+                    :class="a.self_destruct_requested_at ? 'badge-critical' : 'badge-warning'"
+                  >
+                    {{ autoDestructCountdown(a) }}
+                  </span>
+                  <div v-if="a.self_destruct_requested_at" class="cell-sub">
+                    Waiting for agent to uninstall…
+                  </div>
+                </td>
+                <td class="right">
+                  <div class="cell-actions">
+                    <button
+                      v-if="admin && !a.self_destruct_requested_at"
+                      class="btn btn-sm"
+                      @click="restoreTrashedAgent(a)"
+                    >
+                      Restore
+                    </button>
+                    <button
+                      v-if="admin"
+                      class="btn btn-sm btn-danger"
+                      @click="destructTarget = a"
+                    >
+                      <Icon name="trash" :size="13" />
+                      {{ a.self_destruct_requested_at ? 'Force Remove' : 'Delete Forever' }}
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
+
+    <!-- Move Selected Devices to Trash Modal -->
+    <Modal
+      :open="showTrashModal"
+      :title="selectedAgents.length === 1 ? `Move to Trash · ${selectedAgents[0].hostname || selectedAgents[0].name}` : `Move ${selectedAgents.length} Devices to Trash`"
+      @close="showTrashModal = false"
+    >
+      <form class="form-grid" @submit.prevent="confirmMoveSelectedToTrash">
+        <div class="card" style="padding: 10px 12px; background: var(--surface-2); font-size: 12px">
+          <div style="font-weight: 600; margin-bottom: 4px">
+            {{ selectedAgents.length === 1 ? (selectedAgents[0].hostname || selectedAgents[0].name) : `${selectedAgents.length} selected devices` }}
+          </div>
+          <div class="faint">
+            {{ selectedAgents.slice(0, 6).map((a) => a.hostname || a.name).join(', ') }}<template v-if="selectedAgents.length > 6"> and {{ selectedAgents.length - 6 }} more</template>
+          </div>
+        </div>
+        <p class="faint" style="font-size: 12.5px; margin: 0">
+          Trashed devices stop recording metrics and leave Active Inventory. You can restore them anytime from the <strong>Trash</strong> tab or trigger permanent remote self-destruct.
+        </p>
+        <div class="field">
+          <label class="label">Reason (optional)</label>
+          <input v-model="trashReason" class="input" placeholder="Retired hardware, employee offboarded, replaced…" />
+        </div>
+        <div class="inline between mt-sm">
+          <button type="button" class="btn" @click="showTrashModal = false">Cancel</button>
+          <button type="submit" class="btn btn-danger" :disabled="movingToTrash">
+            {{ movingToTrash ? 'Moving…' : 'Move to Trash' }}
+          </button>
+        </div>
+      </form>
+    </Modal>
+
+    <!-- Permanent Delete / Remote Agent Self-Destruct Modal -->
+    <Modal
+      :open="Boolean(destructTarget)"
+      :title="destructTarget ? `Delete Forever · ${destructTarget.hostname || destructTarget.name}` : 'Delete Forever'"
+      @close="destructTarget = null"
+    >
+      <div v-if="destructTarget" class="form-grid">
+        <p style="margin: 0; font-size: 13px">
+          Choose how to permanently remove <strong>{{ destructTarget.hostname || destructTarget.name }}</strong>:
+        </p>
+        <div class="card" style="padding: 12px; background: var(--surface-2); font-size: 12.5px">
+          <strong>Remote Self-Destruct (Recommended)</strong>
+          <p class="faint" style="margin: 4px 0 0">
+            Arms a self-destruct signal. On next contact, the endpoint agent lifts any firewall isolation, removes its service, wipes config/state, deletes itself, and removes the device record automatically so it never contacts the server again.
+          </p>
+        </div>
+        <div class="inline between wrap mt-sm" style="gap: 8px">
+          <button type="button" class="btn" @click="destructTarget = null">Cancel</button>
+          <div class="inline" style="gap: 8px">
+            <button type="button" class="btn" :disabled="triggeringDestruct" @click="triggerSelfDestruct(true)">
+              Force Delete DB Only
+            </button>
+            <button
+              v-if="!destructTarget.self_destruct_requested_at"
+              type="button"
+              class="btn btn-danger"
+              :disabled="triggeringDestruct"
+              @click="triggerSelfDestruct(false)"
+            >
+              {{ triggeringDestruct ? 'Arming…' : 'Arm Self-Destruct' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Modal>
+
+    <!-- Dispose Device / Record Manual Disposal Modal -->
+    <Modal
+      :open="showDisposeModal"
+      :title="disposeTargets.length === 1 ? `Dispose Device · ${disposeTargets[0].hostname || disposeTargets[0].name}` : disposeTargets.length > 1 ? `Dispose ${disposeTargets.length} Selected Devices` : 'Record Disposed Hardware'"
+      @close="showDisposeModal = false"
+    >
+      <form class="form-grid" @submit.prevent="submitDisposal">
+        <div v-if="disposeTargets.length" class="card" style="padding: 10px 12px; background: var(--surface-2); font-size: 12px">
+          <template v-if="disposeTargets.length === 1">
+            <strong>{{ disposeTargets[0].hostname || disposeTargets[0].name }}</strong>
+            <span v-if="disposeTargets[0].computer_model"> · {{ disposeTargets[0].computer_model }}</span>
+            <div class="faint mt-xs">
+              {{ [disposeTargets[0].cpu_model, disposeTargets[0].ram_detail, disposeTargets[0].location].filter(Boolean).join(' · ') || 'Hardware snapshot will be archived permanently in Disposal Register.' }}
+            </div>
+          </template>
+          <template v-else>
+            <strong>{{ disposeTargets.length }} devices selected for disposal</strong>
+            <div class="faint mt-xs">
+              {{ disposeTargets.slice(0, 6).map((a) => a.hostname || a.name).join(', ') }}<template v-if="disposeTargets.length > 6"> and {{ disposeTargets.length - 6 }} more</template>
+            </div>
+          </template>
         </div>
 
         <template v-else>
@@ -1537,6 +2159,21 @@ onBeforeUnmount(() => {
             <div class="field"><label class="label">Original Price (USD)</label><input v-model="disposeForm.purchase_price_usd" class="input" type="number" step="0.01" min="0" placeholder="650.00" /></div>
           </div>
         </template>
+
+        <div class="field">
+          <label class="label">Disposal Status</label>
+          <div class="range-pills">
+            <button type="button" class="range-pill" :class="{ active: disposeForm.disposal_status === 'pending' }" @click="setDisposeFormStatus('pending')">
+              Pending Approval
+            </button>
+            <button type="button" class="range-pill" :class="{ active: disposeForm.disposal_status === 'disposed' }" @click="setDisposeFormStatus('disposed')">
+              Disposed (Approved)
+            </button>
+          </div>
+          <div class="faint" style="font-size: 11px; margin-top: 3px">
+            {{ disposeForm.disposal_status === 'pending' ? 'Holds the device in Disposal Register as Pending until management approves release.' : 'Marks the device as officially released / disposed immediately.' }}
+          </div>
+        </div>
 
         <div class="field">
           <label class="label">Disposal Method</label>
@@ -1559,7 +2196,7 @@ onBeforeUnmount(() => {
             <input v-model="disposeForm.recipient" class="input" :placeholder="disposeForm.disposal_method === 'donate' ? 'Community school / NGO' : disposeForm.disposal_method === 'junk_sale' ? 'Local scrap / junk buyer' : 'Municipal e-waste drop-off'" />
           </div>
           <div v-if="disposeForm.disposal_method === 'junk_sale'" class="field">
-            <label class="label">Sale / Salvage Value (USD)</label>
+            <label class="label">{{ disposeTargets.length > 1 ? 'Total Salvage Value (USD, split across devices)' : 'Sale / Salvage Value (USD)' }}</label>
             <input v-model="disposeForm.disposal_value_usd" class="input" type="number" step="0.01" min="0" placeholder="25.00" />
           </div>
         </div>
@@ -1574,19 +2211,54 @@ onBeforeUnmount(() => {
           <textarea v-model="disposeForm.notes" class="input" rows="2" placeholder="Optional serial verification, drive wiped before disposal, receipt number…"></textarea>
         </div>
 
-        <label v-if="disposeTarget" class="check">
-          <input v-model="disposeForm.move_to_trash" type="checkbox" />
-          <span>Remove from Active Inventory &amp; move endpoint to Trash Bin</span>
-        </label>
+        <div v-if="disposeTargets.length" class="faint" style="font-size: 12px; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line)">
+          Selected device(s) will immediately move out of <strong>Active Inventory</strong> into the <strong>Disposal Register</strong>. If a mistake is made or a computer goes back into use, click <strong>Return to Inventory</strong> inside Disposal Register anytime.
+        </div>
 
         <div class="inline between mt-sm">
           <button type="button" class="btn" @click="showDisposeModal = false">Cancel</button>
           <button type="submit" class="btn btn-primary" :disabled="savingDisposal">
-            {{ savingDisposal ? 'Recording…' : 'Confirm Disposal' }}
+            {{ savingDisposal ? 'Saving…' : disposeForm.disposal_status === 'pending' ? 'Submit as Pending' : 'Confirm Disposed' }}
           </button>
         </div>
       </form>
     </Modal>
+
+    <!-- Toolbar Action Dropdown Menu (Fixed positioning prevents overflow clipping) -->
+    <div
+      v-if="actionMenuPos"
+      class="gsheet-col-menu"
+      :style="{ left: actionMenuPos.x + 'px', top: actionMenuPos.y + 'px', width: '240px' }"
+      @click.stop
+    >
+      <div v-if="!selectedIds.length" class="faint" style="padding: 6px 10px; font-size: 11.5px; line-height: 1.4">
+        Check one or more devices on the left to move to Trash or Disposal.
+      </div>
+      <button
+        class="danger"
+        style="justify-content: flex-start"
+        :disabled="!selectedIds.length || !admin"
+        @click="openActionTrash"
+      >
+        <Icon name="trash" :size="14" />
+        <span>Trash</span>
+      </button>
+      <button
+        style="justify-content: flex-start"
+        :disabled="!selectedIds.length"
+        @click="openActionDispose"
+      >
+        <Icon name="box" :size="14" />
+        <span>Disposal</span>
+      </button>
+      <template v-if="selectedIds.length">
+        <div class="menu-sep"></div>
+        <button style="justify-content: flex-start" @click="selectedIds = []; actionMenuPos = null">
+          <Icon name="x" :size="14" />
+          <span>Clear selection ({{ selectedIds.length }})</span>
+        </button>
+      </template>
+    </div>
 
     <!-- Google-Sheets-Style Column Dropdown Menu (Filter + Sort + Insert/Move/Delete) -->
     <div

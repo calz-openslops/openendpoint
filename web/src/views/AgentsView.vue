@@ -6,6 +6,7 @@ import Modal from '../components/Modal.vue'
 import StatCard from '../components/StatCard.vue'
 import { api } from '../api'
 import { toast, copyText } from '../toast'
+import { confirmDialog } from '../confirm'
 import { onLive } from '../live'
 import { isAdmin } from '../session'
 import { fmtPct, fmtW, fmtTemp, relative, initials, fmtBytes } from '../utils'
@@ -219,7 +220,13 @@ async function triggerSelfDestruct(force = false) {
 }
 
 async function forceRemoveTrashed(agent: Agent) {
-  if (!confirm(`Force remove "${agent.name}" from the database right now without waiting for the agent? Use this for dead or reformatted computers.`)) return
+  const ok = await confirmDialog({
+    title: 'Force Remove Device',
+    message: `Force remove "${agent.name}" from the database right now without waiting for the agent? Use this for dead or reformatted computers.`,
+    confirmText: 'Force Remove',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/agents/${agent.id}?force=true`, { method: 'DELETE' })
     toast(`Removed "${agent.name}" permanently`)

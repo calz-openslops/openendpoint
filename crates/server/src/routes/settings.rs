@@ -31,6 +31,7 @@ const EDITABLE: &[&str] = &[
     "collect_error_logs",
     "log_tail_lines",
     "fps_file",
+    "software_scan_interval_mins",
     "trash_auto_destruct_days",
 ];
 
@@ -119,6 +120,12 @@ pub async fn patch_settings(
                     .parse()
                     .map_err(|_| AppError::bad("invalid trash auto-destruct days"))?;
                 val = days.clamp(0, 3650).to_string();
+            }
+            "software_scan_interval_mins" => {
+                let mins: i64 = val
+                    .parse()
+                    .map_err(|_| AppError::bad("invalid software scan interval"))?;
+                val = mins.clamp(0, 10_080).to_string();
             }
             "agent_interval_secs" => {
                 let n: i64 = val

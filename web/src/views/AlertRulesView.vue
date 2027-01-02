@@ -6,6 +6,7 @@ import SeverityBadge from '../components/SeverityBadge.vue'
 import ToolTabs from '../components/ToolTabs.vue'
 import { api } from '../api'
 import { toast } from '../toast'
+import { confirmDialog } from '../confirm'
 import { onLive } from '../live'
 import { isAdmin } from '../session'
 import { findToolById } from '../tools'
@@ -208,7 +209,13 @@ async function saveRule() {
 }
 
 async function deleteRule(rule: Rule) {
-  if (!confirm(`Delete rule "${rule.name}"?`)) return
+  const ok = await confirmDialog({
+    title: 'Delete Alert Rule',
+    message: `Delete alert rule "${rule.name}"?`,
+    confirmText: 'Delete Rule',
+    tone: 'danger',
+  })
+  if (!ok) return
   try {
     await api(`/rules/${rule.id}`, { method: 'DELETE' })
     toast('Rule deleted')

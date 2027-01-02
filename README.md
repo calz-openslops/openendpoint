@@ -1,25 +1,28 @@
-# openendpoint (`v0.4.5`)
+# openendpoint (`v0.4.8`)
 
-**openendpoint** (`endpoint cybersecurity`) is a lightweight, self-hosted **IT security endpoint reporting and management platform** for Windows and Linux fleets — built for hardware/storage/energy monitoring, security logs, inventory, remote administration, silent software deployment, network quarantine, and device location tracking without intrusive antivirus overhead.
+**openendpoint** (`endpoint cybersecurity`) is a lightweight, self-hosted **IT security endpoint reporting and management platform** for Windows and Linux fleets — built for hardware/storage/energy monitoring, security logs, spreadsheet inventory & disposal tracking, remote administration, silent software deployment & uninstall, task tracking, network quarantine, and device location mapping without intrusive antivirus overhead.
 
 ---
 
-## Included Tools
+## Included Tools & System Modules
 
-| Tool | What it does |
+| Tool / Section | What it does |
 | --- | --- |
-| **Tool 1 · Hardware & Energy** | Live fleet table (CPU, RAM, GPU, Internal Storage, Power, Laptop Battery Lifespan) + per-computer performance graphs (`Live / 1H / 3H / 8H / 24H / 1W / 1M / Custom`, `Min / Avg / Peak`, `Area / Line / Bar / Step / Gauge`) + motherboard-attached internal drive usage, thermal, lifespan, and read/write I/O (excludes USB/external drives). |
+| **Tool 1 · Hardware & Energy** | Live fleet table (CPU, RAM with manufacturer/DDR/speed, GPU0/GPU1 auto-detected integrated & discrete GPUs, zero-overlay Windows ETW Gaming FPS, Internal Storage, Power, Laptop Battery Lifespan) + per-computer performance graphs (`Live / 1H / 3H / 8H / 24H / 1W / 1M / Custom`, `Min / Avg / Peak`, `Area / Line / Bar / Step / Gauge`) with hardware model names on charts + motherboard-attached internal drive usage, thermal, lifespan, and read/write I/O (excludes USB/external drives). |
 | **Tool 2 · Logs** | Centralized endpoint log explorer with built-in Windows Security & Critical event templates, plain-English explanations, `Low / High / Emergency` threat levels, and per-machine or global ignore rules. |
-| **Tool 3 · Computer Inventory** | Spreadsheet-style inventory with auto-synced hardware (Hostname, MAC, CPU, GPU, RAM, Drives, HDMI/DP/VGA Monitors), inline editing, per-column filters, drag-and-drop column reordering, custom columns, live totals, and 24-hour hardware/monitor replacement history. |
-| **Tool 4 · Remote & Software** | PowerShell / Linux Shell remote console, Display Portal, silent `.exe` / `.msi` / `.deb` / script software deployment (up to 250 MB, auto-detected silent flags), one-click **Block Internet** quarantine failsafe (keeps OpenEndpoint HTTPS/HTTP channel alive + auto-rollback), and **Emergency Screen Broadcast** alerts. |
+| **Tool 3 · Computer Inventory** | Spreadsheet-style inventory with auto-synced hardware (Model, Hostname, MAC, CPU, GPU, RAM Manufacturer/Speed, Drives, HDMI/DP/VGA Monitors), inline editing, per-column filters, drag-and-drop column reordering, custom columns, USD-only device pricing, row checkboxes + `Action ▾` menu, **Disposal Register** (`Pending Approval` → `Disposed` + `Return to Inventory`), integrated **Trash** tab with remote self-destruct, and 24-hour hardware/monitor replacement history. |
+| **Tool 4 · Remote & Software** | **Remote PowerShell** (Windows) & **Remote SSH** (Linux), **Native Quick Fixes** (Empty Recycle Bin, Clean Temp, Check Disk / Schedule Bad-Sector Repair, Flush DNS, Repair OS Files, SSD TRIM), **Installed Apps & Silent Remote Uninstall** (low-resource native scheduled scan, filtered to main apps, gaming-aware), **Display Portal**, silent `.exe` / `.msi` / `.deb` / script **Software Deployment** (up to 250 MB, auto-detected silent flags), one-click **Block Internet** quarantine failsafe (keeps OpenEndpoint HTTPS/HTTP channel alive + auto-rollback), and **Emergency Screen Broadcast** alerts. |
 | **Tool 5 · Alerting** | Unified alert inbox, global pause switch, per-tool alert rules, and Telegram notification delivery. |
-| **Tool 6 · Reporting** | Custom multi-tool reports, **Monthly Organization Energy** billing reports (CSV/PDF), and custom dashboards. |
+| **Tool 6 · Reporting** | Custom multi-tool reports, **Monthly Organization Energy** billing reports (CSV/PDF) with separate electricity currency (`USD`, `KHR ៛`, `EUR`, `GBP`, `JPY`, `CAD`, `AUD`), and custom dashboards. |
 | **Tool 7 · Device Map** | 100% free OpenStreetMap / Leaflet device location map (OS GPS / Wi-Fi + free IP fallback, reverse-geocoded city labels, movement trails, and **Missing Watch** instant alerts). |
+| **Tasks (Sidebar)** | Live **Task Notifications** feed right below **Endpoints** showing `Pending` (including offline devices queued for next check-in), `In Progress`, `Done`, and `Failed` tasks across software deployments, silent uninstalls, quick fixes, remote commands, and agent updates — with **Retry**, **Retry All Failed**, **Cancel**, and full output inspection. |
+| **System Logs & Settings** | Real-time **OpenEndpoint Server System Logs** (`Settings → System Logs`), optional RFC 6238 **2FA (Google Authenticator)** with backup recovery codes, dual-route **Local LAN + HTTPS** failover config, and **1-Click Silent Agent Updates**. |
 
-**Security & Agent Highlights**
-- **Optional 2FA (Google Authenticator)** — Per-user RFC 6238 TOTP under **Settings → Account** with locally generated QR codes, 8 single-use recovery backup codes, and admin 2FA reset.
-- **Low-Resource Agent** — Single-threaded Rust binary (~3.5–4.2 MB), native Windows CPU thermals & AMD/Intel RAPL wattage via Microsoft-signed PawnIO, native NVMe & ATA SMART storage thermal/lifespan sensors (Windows & Linux, zero `smartctl` required), auto-detected computer/motherboard model, SMBIOS hardware-ID deduplication, live hostname sync, 1-click silent fleet updates, and **Device Trash Bin + Remote Agent Self-Destruct** (manual or automatic timer).
-- **Multi-Currency Energy Billing** — Supports `USD ($)`, `KHR (៛ Khmer Riel)`, `EUR (€)`, `GBP (£)`, `JPY (¥)`, `CAD`, and `AUD`.
+**Agent Engineering Highlights**
+- **Ultra-Low Resource Footprint (~15–25 MB RAM on Windows)** — Single native Rust binary using Win32 APIs directly (`pdh.dll`, `wevtapi.dll`, `advapi32.dll`, `GetSystemPowerStatus`, `GetDiskFreeSpaceExW`, ETW) with zero periodic PowerShell spawns so games and old hardware never stutter.
+- **Smart Local LAN + HTTPS Dual-Route Failover** — Agents automatically prefer your fast local LAN server when on-site and seamlessly fail over to your public HTTPS domain when off-site (zero extra overhead).
+- **Enterprise Rollout Ready** — Ships with Windows GUI installer (`.exe`), Windows Enterprise Installer (`.msi`), **Active Directory GPO Startup Script** (`ad-deploy-openendpoint.ps1`), and Linux `.deb` + one-line installer.
+- **Hardware-ID Deduplication & Safe Lifecycle** — SMBIOS hardware-ID prevents duplicate records after OS reinstalls; **Trash Bin** supports manual or timed **Agent Self-Destruct** so decommissioned machines cleanly uninstall themselves.
 
 ---
 
@@ -157,9 +160,9 @@ docker compose up -d
 
 ---
 
-## Optional: Expose Over HTTPS (Recommended for Remote Laptops & Tool 7 Map)
+## Optional: HTTPS + Smart Local LAN Failover
 
-If you want devices outside your office/home network to report in over the Internet:
+If you want laptops and remote devices to stay connected outside the office while still using fast local LAN traffic on-site:
 
 1. Point a subdomain (e.g. `endpoint.yourdomain.com`) to your server through **Caddy**, **Nginx**, or **Cloudflare Tunnel**.
    - **Caddy example (`Caddyfile`)**:
@@ -168,8 +171,9 @@ If you want devices outside your office/home network to report in over the Inter
          reverse_proxy 127.0.0.1:5555
      }
      ```
-2. In the web UI, go to **Settings → Deployment**, enter `https://endpoint.yourdomain.com` as the **Public Endpoint URL**, click **Test HTTPS**, and save.
-   - You can also enable automatic migration so existing LAN agents safely verify `/api/health` over HTTPS and switch over with zero downtime.
+2. In the web UI, go to **Settings → Deployment**:
+   - Set **Public Endpoint URL** to `https://endpoint.yourdomain.com` and click **Test HTTPS**.
+   - Optionally set **Local LAN Server URL** (e.g. `http://192.168.1.50:5555`) — agents automatically use the local route when reachable and switch to HTTPS when off-network.
 
 ---
 
@@ -185,13 +189,25 @@ Replace `YOUR_SERVER_URL` below with your server address (for example `http://19
 1. Download **`OpenEndpoint-Agent-Setup.exe`** directly from your server (`YOUR_SERVER_URL/download/OpenEndpoint-Agent-Setup.exe`) or from [GitHub Releases](https://github.com/calz-openslops/openendpoint/releases/latest).
 2. Double-click `OpenEndpoint-Agent-Setup.exe`, approve Administrator (UAC), and enter your **Server URL** and **Enrollment Key**.
 
-#### Method 2 — Administrator PowerShell (Unattended)
+#### Method 2 — Enterprise MSI Installer (Silent / SCCM / Intune / GPO)
+Download **`OpenEndpoint-Agent-Setup.msi`** from [GitHub Releases](https://github.com/calz-openslops/openendpoint/releases/latest) or `YOUR_SERVER_URL/download/OpenEndpoint-Agent-Setup.msi`:
+```cmd
+msiexec /i OpenEndpoint-Agent-Setup.msi /qn SERVER_URL="YOUR_SERVER_URL" ENROLL_KEY="oe_enroll_YOUR_KEY"
+```
+
+#### Method 3 — Active Directory GPO Startup Script
+Download the turnkey GPO deployment script from `YOUR_SERVER_URL/download/ad-deploy.ps1` (or `packaging/ad-deploy-openendpoint.ps1`) to your Domain Controller `SYSVOL\NETLOGON` share and assign it under **Computer Configuration → Policies → Windows Settings → Scripts → Startup → PowerShell Scripts**:
+```powershell
+-Server "https://endpoint.yourdomain.com" -LocalServer "http://192.168.1.50:5555" -Key "oe_enroll_YOUR_KEY" -TagFromOU
+```
+
+#### Method 4 — Administrator PowerShell (Unattended)
 ```powershell
 Invoke-WebRequest "YOUR_SERVER_URL/download/OpenEndpoint-Agent-Setup.exe" -OutFile "$env:TEMP\OpenEndpoint-Setup.exe"
 Start-Process "$env:TEMP\OpenEndpoint-Setup.exe" -ArgumentList '--server "YOUR_SERVER_URL" --key "oe_enroll_YOUR_KEY"' -Verb RunAs
 ```
 
-> **Reinstalling or moving to a new server:** You do **not** need to uninstall first. Simply run `OpenEndpoint-Agent-Setup.exe` again with the new server URL and enrollment key — it automatically stops the old task, replaces the binary, re-enrolls, and restarts cleanly.
+> **Reinstalling or moving to a new server:** You do **not** need to uninstall first. Simply run `OpenEndpoint-Agent-Setup.exe` or `.msi` again with the new server URL and enrollment key — it automatically stops the old task, replaces the binary, re-enrolls, and restarts cleanly.
 
 ### Linux (Ubuntu, Debian, Fedora, Arch, etc.)
 
@@ -202,8 +218,8 @@ curl -fsSL YOUR_SERVER_URL/download/install.sh | sudo sh -s -- --server YOUR_SER
 
 #### Method 2 — Debian / Ubuntu `.deb` Package (from GitHub Releases)
 ```bash
-curl -fsSLO https://github.com/calz-openslops/openendpoint/releases/download/v0.4.5/openendpoint-agent_0.4.5_amd64.deb
-sudo dpkg -i openendpoint-agent_0.4.5_amd64.deb
+curl -fsSLO https://github.com/calz-openslops/openendpoint/releases/download/v0.4.8/openendpoint-agent_0.4.8_amd64.deb
+sudo dpkg -i openendpoint-agent_0.4.8_amd64.deb
 sudo openendpoint-agent enroll --server YOUR_SERVER_URL --key oe_enroll_YOUR_KEY
 sudo openendpoint-agent install-service
 ```
@@ -214,9 +230,9 @@ sudo openendpoint-agent install-service
 
 - **1-Click Silent Fleet Updates**: Go to **Settings → Agent updates**, click **Sync Latest from GitHub**, then click **Update All Outdated** (or update individual computers). Agents download, verify SHA-256, and update silently in the background.
 - **Native Agent UI**: Open **Start Menu → OpenEndpoint Agent** (Windows) or run `openendpoint-agent ui` (Windows/Linux) to view local status or update manually.
-- **Point an existing agent to a new URL** (same database):
+- **Point an existing agent to a new URL** (with optional Local LAN failover):
   ```bash
-  openendpoint-agent set-server https://endpoint.yourdomain.com
+  openendpoint-agent set-server https://endpoint.yourdomain.com --local-server http://192.168.1.50:5555
   ```
 - **Local emergency unisolate** (if a machine was quarantined with Tool 4 Block Internet):
   ```bash
